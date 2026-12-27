@@ -96,9 +96,9 @@ async function syncCredentialExtras(
   cred: ProviderCredential,
   now: number,
 ): Promise<void> {
-  const maybePatch = (pool as { patchCredentialExtras?: (u: string, p: Record<string, string>, n: number) => Promise<boolean> }).patchCredentialExtras
-  if (typeof maybePatch === 'function') {
-    await maybePatch.call(pool, uid, cred.extras ?? {}, now).catch(() => undefined)
+  // Worker RPC 代理会把 .call 当成远端方法名，必须直接在 stub 上调用。
+  if (typeof pool.patchCredentialExtras === 'function') {
+    await pool.patchCredentialExtras(uid, cred.extras ?? {}, now).catch(() => undefined)
     return
   }
   await pool.putCredential(uid, cred, now).catch(() => undefined)

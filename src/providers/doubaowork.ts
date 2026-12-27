@@ -11,6 +11,7 @@
  * | 启动信息 | `POST https://www.doubao.com/alice/user/launch` | 登录 Cookie + CSRF + 桌面 Query |
  * | 模型目录 | `POST https://www.doubao.com/alice/slot/action_bar_v3/brief_list` | 登录 Cookie + CSRF + 桌面 Query |
  * | 流式对话 | `POST https://www.doubao.com/chat/completion` | 登录 Cookie + CSRF + 桌面头 |
+ * | 本次回复 | 仅对带工具的重复标题、需补全的生成图片核对新会话，按需读取原图或更新标题 | 登录 Cookie + CSRF |
  * | 余额配额 | `POST /alice/commerce/sale/subscription/quota/summary/` + `overview/` + `marketing/card/list/` | 登录 Cookie + CSRF |
  * | 签到查询（只读） | `POST https://www.doubao.com/alice/ug/campaign/v3/detail/` | 登录 Cookie + CSRF |
  *
@@ -30,6 +31,8 @@
  * `TextEncoder`、`TextDecoder`、`crypto.randomUUID`），可在 Cloudflare Workers 与 Node.js 双端零分叉运行。
  */
 
+import { DoubaoImages, doubaoFields } from './doubao-images.js'
+import { describeDoubaoTurn, finishDoubaoTurn, readDoubaoConversationId, type DoubaoTurn } from './doubao-conversation.js'
 import {
   ProviderError,
   type ChatRequest,
@@ -2110,7 +2113,10 @@ export function decodeDoubaoWorkToolReply(text: string): {
   return undefined
 }
 
-function buildDoubaoPrompt(body: Record<string, unknown>): string {
+function buildDoubaoPrompt(body: Record<string, unknown>): {
+  promptText: string
+  turn: Pick<DoubaoTurn, 'title' | 'imageRequest'>
+} {
   const rawMessages = Array.isArray(body['messages']) ? body['messages'] : []
   if (rawMessages.length === 0) {
     throw new DoubaoWorkProviderError({
@@ -2124,6 +2130,7 @@ function buildDoubaoPrompt(body: Record<string, unknown>): string {
 
   const instructions: string[] = []
   const turns: Array<{ role: string; text: string }> = []
+  let question = ''
   for (const item of rawMessages) {
     if (item === null || typeof item !== 'object') continue
     const rec = item as Record<string, unknown>
@@ -2148,6 +2155,7 @@ function buildDoubaoPrompt(body: Record<string, unknown>): string {
     if (role === 'system' || role === 'developer') {
       if (text) instructions.push(text)
     } else {
+      if (role === 'user' && text.trim()) question = text
       turns.push({ role, text })
     }
   }
@@ -2193,10 +2201,10 @@ function buildDoubaoPrompt(body: Record<string, unknown>): string {
       if (schema !== undefined) preamble.push(`只输出符合下面 JSON Schema 的 JSON，不加 Markdown：${JSON.stringify(schema)}`)
     }
   }
-  if (preamble.length > 0) {
-    return `${preamble.join('\n')}\n\n${conversationText}`
+  return {
+    promptText: preamble.length ? preamble.join('\n') + '\n\n' + conversationText : conversationText,
+    turn: describeDoubaoTurn(question, preamble[0] === DOUBAOWORK_TOOL_INSTRUCTION),
   }
-  return conversationText
 }
 
 /** 构造发往 `/chat/completion` 的豆包工作请求体。 */
@@ -2204,9 +2212,12 @@ export function buildDoubaoWorkChatPayload(
   credential: ProviderCredential,
   model: string,
   body: Record<string, unknown>,
-): { payload: Record<string, unknown>; resolvedModel: string; promptText: string; reasoningLevel: number } {
+): { payload: Record<string, unknown>; resolvedModel: string; promptText: string; reasoningLevel: number; turn: DoubaoTurn } {
   const resolvedModel = resolveDoubaoWorkModel(model)
-  const promptText = buildDoubaoPrompt(body)
+  const { promptText, turn } = buildDoubaoPrompt(body)
+  const localConversationId = 'local_' + crypto.randomUUID().replaceAll('-', '')
+  const localMessageId = crypto.randomUUID()
+  const started = Date.now()
   const reasoningLevel = mapDoubaoWorkReasoningLevel(body, 5)
   const botId = credential.extras['bot_id'] || DOUBAOWORK_DEFAULT_BOT_ID
   const itemId = resolvedModel === 'seed-lite-7b' || resolvedModel.startsWith('person-') ? 10001 : 9
@@ -2218,14 +2229,14 @@ export function buildDoubaoWorkChatPayload(
     client_meta: {
       bot_id: botId,
       conversation_id: '',
-      local_conversation_id: `local_${crypto.randomUUID().replaceAll('-', '')}`,
+      local_conversation_id: localConversationId,
       last_section_id: '',
       last_message_index: 0,
       local_permissions: [],
     },
     messages: [
       {
-        local_message_id: crypto.randomUUID(),
+        local_message_id: localMessageId,
         message_status: 0,
         content_block: [
           {
@@ -2251,7 +2262,7 @@ export function buildDoubaoWorkChatPayload(
     option: {
       need_create_conversation: true,
       send_message_scene: '',
-      create_time_ms: Date.now(),
+      create_time_ms: started,
       unique_key: crypto.randomUUID(),
       agent_mode: 1,
       need_deep_think: itemId,
@@ -2321,7 +2332,10 @@ export function buildDoubaoWorkChatPayload(
     },
   }
 
-  return { payload, resolvedModel, promptText, reasoningLevel }
+  return {
+    payload, resolvedModel, promptText, reasoningLevel,
+    turn: { ...turn, botId, localConversationId, localMessageId, started },
+  }
 }
 
 // ─────────────────────────── SSE 解析与 OpenAI 转换 ───────────────────────────
@@ -2393,7 +2407,7 @@ function estimateTokens(text: string): number {
 function extractBlocksFromHolder(holder: unknown): Array<Record<string, unknown>> {
   if (holder === null || typeof holder !== 'object') return []
   const rec = holder as Record<string, unknown>
-  if (Array.isArray(rec['content_block'])) {
+  if (Array.isArray(rec['content_block']) && rec['content_block'].length) {
     return rec['content_block'].filter((b): b is Record<string, unknown> => b !== null && typeof b === 'object')
   }
   const content = rec['content']
@@ -2435,8 +2449,10 @@ function extractBlocksFromHolder(holder: unknown): Array<Record<string, unknown>
   return []
 }
 
-function extractBlockText(block: Record<string, unknown>): string | undefined {
-  const content = block['content']
+function extractBlockText(block: Record<string, unknown>, blockType: number): string | undefined {
+  const raw = block['content']
+  const content = typeof raw === 'string' && (blockType === 10000 || blockType === 10040)
+    ? doubaoFields(raw) : raw
   if (content !== null && typeof content === 'object' && !Array.isArray(content)) {
     const c = content as Record<string, unknown>
     const textBlock = c['text_block']
@@ -2458,6 +2474,17 @@ function extractBlockText(block: Record<string, unknown>): string | undefined {
 /** 豆包 SSE 状态机：精确维护 block 表、分离 `10040`（思考）与 `10000`（正文）并提取真实 usage。 */
 export class DoubaoWorkSseParser {
   private readonly blocks = new Map<string, DoubaoBlockState>()
+  private readonly ignored = new Set<string>()
+  readonly images = new DoubaoImages()
+  conversationId = ''
+
+  // 历史消息只能补图片，不能把整条正文或工具调用重放一遍。
+  addReplyImages(message: Record<string, unknown>): void {
+    for (const [idx, block] of extractBlocksFromHolder(message).entries()) {
+      if (block.is_deleted === true || Number(block.patch_type) === 3) continue
+      this.images.observe('reply:' + idx, Number(block.block_type), block)
+    }
+  }
   private lastChunk: { messageId: string; block: Record<string, unknown> } | undefined
   finished = false
   reportedPromptTokens: number | undefined
@@ -2483,20 +2510,22 @@ export class DoubaoWorkSseParser {
     defaultPatchType = 2,
   ): DoubaoStreamDelta[] {
     const deltas: DoubaoStreamDelta[] = []
-    for (const block of updates) {
-      const blockId = typeof block['block_id'] === 'string' && block['block_id'] !== ''
-        ? block['block_id']
-        : `anon-${block['block_type'] ?? 10000}`
+    for (const [index, block] of updates.entries()) {
+      const media = [10010, 10084, 2074].includes(Number(block.block_type))
+      const blockId = pickString(block, 'block_id')
+        || 'anon-' + String(block.block_type ?? 10000) + (media ? '-' + index : '')
       const key = `${messageId}:${blockId}`
       const prior = this.blocks.get(key)
       const patchType = Number(block['patch_type'] ?? defaultPatchType)
       if (patchType === 3 || block['is_deleted'] === true) {
         this.blocks.delete(key)
+        this.images.delete(key)
         continue
       }
 
       const blockType = Number(block['block_type'] ?? prior?.blockType ?? 10000)
-      const parentId = typeof block['parent_id'] === 'string' ? block['parent_id'] : (prior?.parentId ?? '')
+      const parentId = block.parent_id != null || block.parent_block_id != null
+        ? pickString(block, 'parent_id', 'parent_block_id') : prior?.parentId ?? ''
       const state: DoubaoBlockState = {
         blockId,
         blockType,
@@ -2505,7 +2534,9 @@ export class DoubaoWorkSseParser {
       }
       this.blocks.set(key, state)
 
-      const rawText = extractBlockText(block)
+      this.images.observe(key, blockType, block, patchType === 1)
+      if (blockType === 10010 || blockType === 10084 || blockType === 2074) continue
+      const rawText = extractBlockText(block, blockType)
       if (rawText === undefined) continue
 
       const nextText = patchType === 1 ? state.text + rawText : rawText
@@ -2569,6 +2600,8 @@ export class DoubaoWorkSseParser {
       throw toDoubaoProviderError(200, data, rawEvent.data)
     }
 
+    if (!this.conversationId) this.conversationId = readDoubaoConversationId(data)
+
     if (eventName === 'SSE_REPLY_END') {
       const endType = Number(data['end_type'] ?? 3)
       if (endType === 3 || endType === 2 || data['end_type'] === undefined) {
@@ -2584,8 +2617,12 @@ export class DoubaoWorkSseParser {
           : undefined
       if (!msg) return []
       // 跳过用户自身回显（user_type === 1），只消费助手回复（user_type === 2 或未标注）
-      if (msg['user_type'] !== undefined && Number(msg['user_type']) !== 2) return []
       const msgId = pickString(msg, 'message_id') || 'full'
+      if (msg.user_type !== undefined && Number(msg.user_type) !== 2) {
+        if (msgId !== 'full') this.ignored.add(msgId)
+        this.lastChunk = undefined
+        return []
+      }
       return this.applyBlocks(msgId, extractBlocksFromHolder(msg), 2)
     }
 
@@ -2595,11 +2632,21 @@ export class DoubaoWorkSseParser {
           ? (data['meta'] as Record<string, unknown>)
           : {}
       const msgId = pickString(meta, 'message_id') || pickString(data, 'message_id') || 'stream-msg'
+      const userType = meta.user_type ?? data.user_type
+      if (userType !== undefined && Number(userType) !== 2) {
+        if (msgId !== 'stream-msg') this.ignored.add(msgId)
+        this.lastChunk = undefined
+        return []
+      }
       return this.applyBlocks(msgId, extractBlocksFromHolder(data), 2)
     }
 
     if (eventName === 'STREAM_CHUNK') {
       const msgId = pickString(data, 'message_id') || 'stream'
+      if (this.ignored.has(msgId) || (data.user_type !== undefined && Number(data.user_type) !== 2)) {
+        this.lastChunk = undefined
+        return []
+      }
       const patchOps = Array.isArray(data['patch_op']) ? data['patch_op'] : []
       const out: DoubaoStreamDelta[] = []
       for (const rawOp of patchOps) {
@@ -2639,7 +2686,8 @@ export class DoubaoWorkSseParser {
         const blocks = extractBlocksFromHolder(patchVal)
         const patchType = Number(op['patch_type'] ?? 2)
         out.push(...this.applyBlocks(msgId, blocks, patchType))
-        if (blocks.length === 1 && blocks[0]) {
+        this.lastChunk = undefined
+        if (blocks.length === 1 && blocks[0] && patchType !== 3 && !blocks[0].is_deleted) {
           this.lastChunk = { messageId: msgId, block: blocks[0] }
         }
       }
@@ -2709,7 +2757,7 @@ export async function chat(
 ): Promise<Response> {
   // 纯 Cookie 导入缺服务端设备上下文时，先用 launch 补齐 config.web_id / ttwid
   await enrichDoubaoWorkContext(credential, request.signal)
-  const { payload, resolvedModel, promptText } = buildDoubaoWorkChatPayload(
+  const { payload, resolvedModel, promptText, turn } = buildDoubaoWorkChatPayload(
     credential,
     request.model || DOUBAOWORK_DEFAULT_MODEL,
     request.body,
@@ -2796,17 +2844,14 @@ export async function chat(
   let wallPrefix = ''
   let wallHitWaitChunks = 0
   let totalOutputText = ''
-  let toolText = ''
+  let replyText = ''
   const queuedFrames: string[] = []
 
   const emitContent = (text: string): void => {
     if (!text) return
-    if (toolMode) {
-      totalOutputText += text
-      toolText += text
-      return
-    }
     totalOutputText += text
+    replyText += text
+    if (toolMode) return
     queuedFrames.push(buildOpenAiSseChunk(meta, { content: text }, null))
   }
 
@@ -2901,25 +2946,32 @@ export async function chat(
     throw err
   }
 
-  const buildFinalFrames = (): string[] => {
+  const buildFinalFrames = async (): Promise<string[]> => {
     const out: string[] = []
-    let finishReason = 'stop'
-    if (toolMode) {
-      const decoded = decodeDoubaoWorkToolReply(toolText)
-      if (decoded?.toolCalls && decoded.toolCalls.length > 0) {
-        if (decoded.content) out.push(buildOpenAiSseChunk(meta, { content: decoded.content }, null))
-        out.push(
-          buildOpenAiSseChunk(
-            meta,
-            { tool_calls: decoded.toolCalls.map((call, index) => ({ index, ...call })) },
-            null,
-          ),
-        )
-        finishReason = 'tool_calls'
-      } else {
-        const contentText = decoded !== undefined ? decoded.content : toolText
-        if (contentText) out.push(buildOpenAiSseChunk(meta, { content: contentText }, null))
+    const format = doubaoFields(request.body.response_format).type
+    const allowMarkdown = format !== 'json_object' && format !== 'json_schema'
+    const needPicture = allowMarkdown && (parser.images.indicated || turn.imageRequest) && parser.images.needsOriginal
+    if ((turn.title || needPicture) && !request.signal.aborted) {
+      const signal = buildTimedSignal(request.signal, 4500)
+      try {
+        const message = await finishDoubaoTurn(turn, parser.conversationId, needPicture,
+          (path, body) => doubaoPostJson(credential, path, body, signal))
+        if (message) parser.addReplyImages(message)
+      } catch {
+        // 会话元数据是可选补充。不要把错误正文、签名链接或 Cookie 写入日志。
+        if (!request.signal.aborted) console.warn('[doubaowork] 无法核实本次会话，保留原始回复')
       }
+    }
+    const decoded = toolMode ? decodeDoubaoWorkToolReply(replyText) : undefined
+    const text = decoded?.content ?? replyText
+    if (toolMode && text) out.push(buildOpenAiSseChunk(meta, { content: text }, null))
+    const pictures = allowMarkdown ? parser.images.markdown(text) : ''
+    if (pictures) out.push(buildOpenAiSseChunk(meta, { content: pictures }, null))
+
+    const calls = decoded?.toolCalls
+    const finishReason = calls?.length ? 'tool_calls' : 'stop'
+    if (calls?.length) {
+      out.push(buildOpenAiSseChunk(meta, { tool_calls: calls.map((call, index) => ({ index, ...call })) }, null))
     }
     const promptTokens = parser.reportedPromptTokens ?? estimateTokens(promptText)
     const completionTokens = estimateTokens(totalOutputText)
@@ -2947,7 +2999,7 @@ export async function chat(
             if (frame) controller.enqueue(encoder.encode(frame))
           }
           if (parser.finished || streamEof) {
-            for (const f of buildFinalFrames()) controller.enqueue(encoder.encode(f))
+            for (const f of await buildFinalFrames()) controller.enqueue(encoder.encode(f))
             closed = true
             controller.close()
           }
@@ -2955,7 +3007,7 @@ export async function chat(
         }
 
         if (parser.finished || streamEof) {
-          for (const f of buildFinalFrames()) controller.enqueue(encoder.encode(f))
+          for (const f of await buildFinalFrames()) controller.enqueue(encoder.encode(f))
           closed = true
           controller.close()
           return
@@ -2981,7 +3033,7 @@ export async function chat(
               }
             }
             for (const f of queuedFrames.splice(0)) controller.enqueue(encoder.encode(f))
-            for (const f of buildFinalFrames()) controller.enqueue(encoder.encode(f))
+            for (const f of await buildFinalFrames()) controller.enqueue(encoder.encode(f))
             closed = true
             controller.close()
             return
@@ -2992,14 +3044,14 @@ export async function chat(
           if (queuedFrames.length > 0) {
             for (const f of queuedFrames.splice(0)) controller.enqueue(encoder.encode(f))
             if (parser.finished) {
-              for (const f of buildFinalFrames()) controller.enqueue(encoder.encode(f))
+              for (const f of await buildFinalFrames()) controller.enqueue(encoder.encode(f))
               closed = true
               controller.close()
             }
             return
           }
           if (parser.finished) {
-            for (const f of buildFinalFrames()) controller.enqueue(encoder.encode(f))
+            for (const f of await buildFinalFrames()) controller.enqueue(encoder.encode(f))
             closed = true
             controller.close()
             return
