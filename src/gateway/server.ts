@@ -56,6 +56,7 @@ import { traceActive, traceAdd, traceAsync, traceBatchMs, traceFrame, traceStrea
 import { resolveSafetyFor, safetyConfigFor } from './safety.js'
 import { throttleUpstream } from './throttle.js'
 import { ERROR_CHECK_FRAMES, ERROR_HINT_PATTERN, aggregateSse, createFrameTranslator, detectErrorFrame, doneFrame, errorFrame, isEmptyAssistantTurn, mayHaveUsage, parseSseLine, sseHeaders, translateFrame } from './stream.js'
+import { doubaoQuotaNotice, doubaoQuotaPatch, doubaoQuotaUntil } from '../providers/doubao-quota.js'
 import { jsonError, parseRetryAfterMs } from './http.js'
 import {
   ZERO_OUTPUT_COOLDOWN_MS,
@@ -3614,6 +3615,13 @@ export async function handleProviderChat(input: {
     }
 
     const credential = (await pool.getCredential(picked.uid)) as ProviderCredential | undefined
+    if (providerId === 'doubaowork' && credential) {
+      const until = doubaoQuotaUntil(credential)
+      if (until) {
+        const message = doubaoQuotaNotice(until, credential.extras.doubao_quota_estimated === '1')
+        return { response: jsonError(402, message, 'insufficient_quota') }
+      }
+    }
     if (credential === undefined) {
       lastError = { status: 500, message: '账号缺少凭据' }
       continue
@@ -3744,6 +3752,21 @@ export async function handleProviderChat(input: {
       const message = error instanceof Error ? error.message : String(error)
       const pe = error as { name?: string; httpStatus?: number; code?: unknown; retryable?: unknown; kind?: unknown }
       const peStatus = typeof pe?.httpStatus === 'number' ? pe.httpStatus : 0
+      // 豆包以 HTTP 200 正文提示周额度耗尽。不要转成 502、换号或让客户端反复建会话。
+      if (providerId === 'doubaowork' && pe?.code === 'quota_exhausted') {
+        const now = Date.now()
+        const patch = doubaoQuotaPatch((error as { resetsAt?: number }).resetsAt, now)
+        const notice = doubaoQuotaNotice(Number(patch.doubao_quota_until), patch.doubao_quota_estimated === '1')
+        await pool.patchCredentialExtras(picked.uid, patch, now).catch(logPoolError('patchCredentialExtras'))
+        recordLog(pool, {
+          type: 'error', model: providerId + '/' + model, provider: providerId, uid: picked.uid,
+          status: 402, error: notice, durationMs: now - requestStartedAt, stream: wantsStream,
+        }, ctx)
+        return { response: jsonError(402, notice, 'insufficient_quota') }
+      }
+      if (providerId === 'doubaowork' && peStatus === 400 && pe?.retryable === false) {
+        return { response: jsonError(400, message, 'invalid_request_error') }
+      }
 
       // ⚠️ **续期也要在 catch 分支里做**（实测踩到的架构不一致）。
       //

@@ -11,8 +11,15 @@
  * ⚠️ 注入的网页内容是**不可信数据**，提示词里明确要求模型只当资料引用。
  */
 import type { Env } from '../env.js'
+import { subkeyOf } from './authz.js'
 import { json, jsonError } from './http.js'
 import { buildDualRealmTargets, resolveMediaRealm, runMediaFetch, runMediaSearch } from './media-router.js'
+
+// 在协议转换前处理豆包，避免预检索、解析工作区工具和把工具定义回显给客户端。
+export function doubaoNativeOnly(model: string, ctx?: ExecutionContext): boolean {
+  return /^(?:(?:expiring|expiringonly)\/)?doubaowork\//i.test(model.trim())
+    || subkeyOf(ctx)?.limits.provider === 'doubaowork'
+}
 
 export const WEB_TOOL_MODELS = ['wb-search', 'wb-fetch', 'wb-search-fetch'] as const
 export type WebToolModel = (typeof WEB_TOOL_MODELS)[number]

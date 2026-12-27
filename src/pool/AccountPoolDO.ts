@@ -1,3 +1,4 @@
+import { doubaoQuotaNotice, doubaoQuotaUntil } from '../providers/doubao-quota.js'
 import { canonical, type Patch } from '../sync/merge.js'
 import { nativeKeyProvider, preferredModels } from '../providers/compatible-models.js'
 import { AccountEditError, applyEdit, authChanged, editKind, editView, sameStaticKey, type EditResult } from './account-edit.js'
@@ -1106,6 +1107,16 @@ export class AccountPoolDO extends DurableObject<Env> {
       if (pruneExpired(state, now, MODEL_COST_TTL_MS)) {
         // 剪枝结果不回写：过期条目不影响判定，回写反而多一次 SQLite 往返。
         // 下次真实状态变更时会一并落盘。
+      }
+      // 将已经确认的周额度投影给面板和自动选路。只改本次返回值，不污染通用冷却和账号禁用标记。
+      if (state.provider === 'doubaowork' && !state.disabled) {
+        const cred = await this.getCredential(state.uid).catch(() => undefined) as ProviderCredential | undefined
+        const until = doubaoQuotaUntil(cred, now)
+        if (until > state.until) {
+          state.until = until
+          state.coolKind = 'soft'
+          state.reason = doubaoQuotaNotice(until, cred?.extras.doubao_quota_estimated === '1')
+        }
       }
       out.push(state)
     }

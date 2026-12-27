@@ -11,7 +11,7 @@
  * | 启动信息 | `POST https://www.doubao.com/alice/user/launch` | 登录 Cookie + CSRF + 桌面 Query |
  * | 模型目录 | `POST https://www.doubao.com/alice/slot/action_bar_v3/brief_list` | 登录 Cookie + CSRF + 桌面 Query |
  * | 流式对话 | `POST https://www.doubao.com/chat/completion` | 登录 Cookie + CSRF + 桌面头 |
- * | 本次回复 | 仅对带工具的重复标题、需补全的生成图片核对新会话，按需读取原图或更新标题 | 登录 Cookie + CSRF |
+ * | 本次回复 | 仅对需补全的生成图片核对本次会话，按需只读原图 | 登录 Cookie + CSRF |
  * | 余额配额 | `POST /alice/commerce/sale/subscription/quota/summary/` + `overview/` + `marketing/card/list/` | 登录 Cookie + CSRF |
  * | 签到查询（只读） | `POST https://www.doubao.com/alice/ug/campaign/v3/detail/` | 登录 Cookie + CSRF |
  *
@@ -19,8 +19,8 @@
  *
  * 1. **HTTP 200 正文额度墙拦截**：免费额度用尽时，豆包不返 429，而是以 HTTP 200 正文吐出
  *    「近 7 天免费额度已用完，预计12月11日 19:57 恢复」等提示。本适配器在流开头做有界前缀探测
- *    （缓冲前 ~120 字；不匹配立刻放行以保首字速度），命中时立即中止上游流并抛出可换号冷却的
- *    `429` 错误，同时解析 UTC+8 恢复时间 `resetsAt`。
+ *    （缓冲前 ~120 字；不匹配立刻放行以保首字速度），命中后中止上游流，网关返回不可重试的
+ *    `402` 错误，并按账号保存 UTC+8 恢复时间 `resetsAt`。
  * 2. **绝不调用 Web 签到写接口 `/alice/ug/campaign/landing/checkin`**：实测 Web 侧调用写入接口
  *    必定返回 `710010702` 且不可逆作废当天 200 额度。`checkin()` 严格只读 `/alice/ug/campaign/v3/detail/`
  *    的 `daily_signin` 状态与连续签到天数，并提示用户前往官方电脑端签到。
@@ -31,8 +31,9 @@
  * `TextEncoder`、`TextDecoder`、`crypto.randomUUID`），可在 Cloudflare Workers 与 Node.js 双端零分叉运行。
  */
 
-import { DoubaoImages, doubaoFields } from './doubao-images.js'
-import { describeDoubaoTurn, finishDoubaoTurn, readDoubaoConversationId, type DoubaoTurn } from './doubao-conversation.js'
+import { doubaoQuotaUntil, doubaoQuotaNotice } from './doubao-quota.js'
+import { DOUBAO_IMAGE_HOST, DoubaoImages, doubaoFields } from './doubao-images.js'
+import { isDoubaoImageRequest, readDoubaoImageReply, readDoubaoConversationId, type DoubaoTurn } from './doubao-conversation.js'
 import {
   ProviderError,
   type ChatRequest,
@@ -993,7 +994,7 @@ export const DOUBAOWORK_QUOTA_WALL_REGEX =
 
 /** 扩展耗尽表达正则（覆盖「近7天免费额度已用完」「免费额度已使用完」「额度已耗尽」等变体）。 */
 const QUOTA_EXHAUSTED_PREFIX_RE =
-  /(?:近\s*7\s*天\s*)?免费额度已(?:经)?(?:使用)?(?:用完|用尽|耗尽|完)|额度已(?:经)?(?:使用)?(?:用完|用尽|耗尽|完)/
+  /^\s*(?:抱歉[，,。！!\s]*)?(?:当前|您的|你的)?(?:近\s*7\s*天\s*)?(?:免费)?额度已(?:经)?(?:使用)?(?:用完|用尽|耗尽|完)/
 
 /** 候选额度墙起手短语（用于流式前缀不匹配时立刻放行，绝不拖慢首字）。 */
 const QUOTA_WALL_CANDIDATE_HEADS: readonly string[] = [
@@ -1156,7 +1157,7 @@ export function probeDoubaoWorkQuotaWall(text: string, nowMs = Date.now()): Quot
   return { wall: false, hold: maybeHead }
 }
 
-/** 构造额度墙 429 异常（附带可读 UTC+8 恢复时刻，便于网关 `parseResetAt` 自动冷却到恢复点）。 */
+/** 构造额度墙 429 异常（附带可读 UTC+8 恢复时刻，供网关保存本账号的恢复时间）。 */
 export function buildDoubaoWorkQuotaWallError(text: string, nowMs = Date.now()): DoubaoWorkProviderError {
   const resetsAt = parseDoubaoWorkResetAt(text, nowMs)
   const snippet = text.trim().slice(0, 200)
@@ -1164,7 +1165,7 @@ export function buildDoubaoWorkQuotaWallError(text: string, nowMs = Date.now()):
   return new DoubaoWorkProviderError({
     message: `豆包工作额度已耗尽（HTTP 200 额度墙拦截）：${snippet}${resetSuffix}`,
     httpStatus: 429,
-    retryable: true,
+    retryable: false,
     code: 'quota_exhausted',
     category: 'quota_wall',
     ...(resetsAt !== undefined ? { resetsAt } : {}),
@@ -2024,187 +2025,108 @@ function extractOpenAiMessageText(content: unknown): string {
   return parts.join('')
 }
 
-/** 工具桥接指令（对齐 magpie `protocol.mjs` 的文本约定，豆包上游不支持原生 function tools）。 */
-export const DOUBAOWORK_TOOL_INSTRUCTION =
-  '工具传输协议：需要调用外部工具时，只输出一个完整 JSON 对象，不加 Markdown、不加解释，格式为'
-  + '{"content":"要说的文字或空字符串","tool_calls":[{"name":"工具名","arguments":{}}]}。'
-  + '工具名和参数必须严格使用 tools 中给出的名称与 parameters Schema；只能提出调用，不要编造执行结果。'
-  + 'tool_choice 为 required 或指定了工具名时必须返回对应调用；parallel_tool_calls 为 false 时最多一个。'
-  + 'tool_choice 为 auto 且无需调用工具时，直接输出答复正文，不要包成 JSON。'
-
-export function doubaoWorkToolsEnabled(body: Record<string, unknown>): boolean {
-  return Array.isArray(body['tools']) && body['tools'].length > 0 && body['tool_choice'] !== 'none'
+/** 去除客户端注入的环境说明。只认完整的用户提问，不能把工具回传当成新问题。 */
+function doubaoUserText(raw: string): string {
+  const open = '<user_query>'
+  const close = '</user_query>'
+  const start = raw.lastIndexOf(open)
+  if (start >= 0) {
+    const end = raw.indexOf(close, start + open.length)
+    if (end < 0) return ''
+    const tail = raw.slice(end + close.length)
+    if (/<system-reminder\b[^>]*data-role=["']error-recovery|<tool_result\b/i.test(tail)) return ''
+    return raw.slice(start + open.length, end).trim()
+  }
+  return raw.replace(/<system-reminder\b[^>]*>[\s\S]*?<\/system-reminder>/gi, '')
+    .replace(/<system-reminder\b[\s\S]*$/i, '').trim()
 }
 
-/** 从 OpenAI `tools` 数组提取给模型的精简定义。 */
-function buildDoubaoWorkToolSpecs(body: Record<string, unknown>): Array<Record<string, unknown>> {
-  if (!Array.isArray(body['tools'])) return []
-  const out: Array<Record<string, unknown>> = []
-  for (const raw of body['tools']) {
-    if (raw === null || typeof raw !== 'object') continue
-    const rec = raw as Record<string, unknown>
-    const fn = rec['function'] !== null && typeof rec['function'] === 'object' && !Array.isArray(rec['function'])
-      ? (rec['function'] as Record<string, unknown>)
-      : rec
-    const name = typeof fn['name'] === 'string' ? fn['name'].trim() : ''
-    if (!name) continue
-    out.push({
-      name,
-      ...(typeof fn['description'] === 'string' && fn['description'] !== '' ? { description: fn['description'] } : {}),
-      ...(fn['parameters'] !== undefined && fn['parameters'] !== null ? { parameters: fn['parameters'] } : {}),
-    })
-  }
-  return out
-}
-
-/** 解析模型按工具传输协议返回的 JSON；不是该形状时返回 undefined（按普通正文处理）。 */
-export function decodeDoubaoWorkToolReply(text: string): {
-  content: string
-  toolCalls: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>
-} | undefined {
-  const trimmed = String(text ?? '').trim()
-  if (!trimmed) return undefined
-  const attempts: string[] = []
-  const fenced = trimmed.match(/```[a-zA-Z]*\s*([\s\S]*?)```/)
-  if (fenced && fenced[1]) attempts.push(fenced[1].trim())
-  attempts.push(trimmed)
-  const first = trimmed.indexOf('{')
-  const last = trimmed.lastIndexOf('}')
-  if (first >= 0 && last > first) attempts.push(trimmed.slice(first, last + 1))
-  for (const candidate of attempts) {
-    let value: unknown
-    try {
-      value = JSON.parse(candidate)
-    } catch {
-      continue
-    }
-    if (value === null || typeof value !== 'object' || Array.isArray(value)) continue
-    const rec = value as Record<string, unknown>
-    if (!('tool_calls' in rec) && !('content' in rec)) continue
-    const rawCalls = Array.isArray(rec['tool_calls']) ? rec['tool_calls'] : []
-    const toolCalls: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }> = []
-    for (const rawCall of rawCalls) {
-      if (rawCall === null || typeof rawCall !== 'object' || Array.isArray(rawCall)) continue
-      const call = rawCall as Record<string, unknown>
-      const nestedFn = call['function'] !== null && typeof call['function'] === 'object'
-        ? (call['function'] as Record<string, unknown>)
-        : undefined
-      const name = typeof call['name'] === 'string'
-        ? call['name'].trim()
-        : (typeof nestedFn?.['name'] === 'string' ? nestedFn['name'].trim() : '')
-      if (!name) continue
-      const rawArgs = call['arguments'] ?? nestedFn?.['arguments']
-      let argsText = '{}'
-      if (typeof rawArgs === 'string' && rawArgs.trim() !== '') argsText = rawArgs
-      else if (rawArgs !== undefined && rawArgs !== null) {
-        try { argsText = JSON.stringify(rawArgs) } catch { argsText = '{}' }
-      }
-      toolCalls.push({
-        id: `call_${crypto.randomUUID().replaceAll('-', '').slice(0, 24)}`,
-        type: 'function',
-        function: { name, arguments: argsText },
-      })
-    }
-    const content = typeof rec['content'] === 'string' ? rec['content'] : ''
-    if (toolCalls.length === 0 && !('content' in rec)) continue
-    // 普通回答被包成 {"content": "..."} 也拆出正文（工具场景下模型偶尔这样回）
-    return { content, toolCalls }
-  }
-  return undefined
+function toolEnvelope(text: string): boolean {
+  return /^(?:工具传输协议[：:]|可用工具[：:]|<tool_(?:result|use)\b|<function_call\b)/i.test(text)
+    || /^\s*[{[]/.test(text) && /"(?:tool_calls|tool_use_id|image_gen_tool_result|tool_result)"\s*[:,}]/.test(text)
 }
 
 function buildDoubaoPrompt(body: Record<string, unknown>): {
   promptText: string
-  turn: Pick<DoubaoTurn, 'title' | 'imageRequest'>
+  imageRequest: boolean
 } {
-  const rawMessages = Array.isArray(body['messages']) ? body['messages'] : []
-  if (rawMessages.length === 0) {
+  const messages = Array.isArray(body.messages) ? body.messages : []
+  // 豆包仅提供聊天和上游原生生图。工具描述、结果及 WorkBuddy 系统上下文均不离开路由器。
+  let clientContext = !!(Array.isArray(body.tools) && body.tools.length || Array.isArray(body.functions) && body.functions.length)
+  const instructions: string[] = []
+  const turns: Array<{ role: 'user' | 'assistant'; text: string }> = []
+  let haveQuestion = false
+  let attachment = false
+  for (const raw of messages) {
+    if (raw == null || typeof raw !== 'object') continue
+    const m = raw as Record<string, unknown>
+    const role = m.role ?? 'user'
+    if (role === 'tool' || role === 'function' || m.tool_call_id || m.function_call || (Array.isArray(m.tool_calls) && m.tool_calls.length)) {
+      haveQuestion = false
+      clientContext = true
+      continue
+    }
+    const text = extractOpenAiMessageText(m.content)
+    if (role === 'system' || role === 'developer') {
+      if (/<system-reminder\b|\bWorkBuddy\b|工具传输协议[：:]/i.test(text)) clientContext = true
+      else if (text.trim()) instructions.push(text.trim())
+      continue
+    }
+    if (role === 'assistant') {
+      haveQuestion = false
+      // 上一轮签名图片地址只交付给客户端，不作为后续聊天的文本上下文。
+      const answer = text.replace(/!?\[[^\]\n]*\]\(([^)\s]+)\)/g, (full, destination: string) => {
+        try { return DOUBAO_IMAGE_HOST.test(new URL(destination).hostname) ? '' : full }
+        catch { return full }
+      }).trim()
+      if (turns.length && answer && !toolEnvelope(answer) && !/<system-reminder\b|<tool_result\b/.test(answer)) {
+        turns.push({ role, text: answer })
+      }
+      continue
+    }
+    if (role !== 'user') continue
+    if (/<user_query>|<system-reminder\b/.test(text)) clientContext = true
+    const parts = Array.isArray(m.content) ? m.content.map(doubaoFields) : []
+    const hasResult = parts.some(p => p.type === 'tool_result' || p.type === 'function_call_output')
+    if (hasResult) clientContext = true
+    attachment = parts.some(p => ['image_url', 'image', 'input_image'].includes(String(p.type)))
+    const clean = doubaoUserText(text)
+    haveQuestion = !!clean && !toolEnvelope(clean) && !(hasResult && !text.includes('<user_query>'))
+    if (haveQuestion) turns.push({ role: 'user', text: clean })
+  }
+  if (attachment) {
     throw new DoubaoWorkProviderError({
-      message: '豆包工作请求缺少 messages 数组',
-      httpStatus: 400,
-      retryable: false,
-      code: 'invalid_request',
-      category: 'bad_request',
+      message: '豆包工作当前不支持上传图片，可用文字描述需要生成的图片。',
+      httpStatus: 400, retryable: false, code: 'image_not_supported', category: 'bad_request',
     })
   }
+  const current = turns.at(-1)
+  if (!haveQuestion || !current || current.role !== 'user') {
+    throw new DoubaoWorkProviderError({
+      message: '豆包工作只接受用户聊天和原生生图请求，不执行客户端工具或续跑工具结果。',
+      httpStatus: 400, retryable: false, code: 'no_user_query', category: 'bad_request',
+    })
+  }
+  const imageRequest = isDoubaoImageRequest(current.text)
+  // 生图不重放上一次工具或答案，也不夹入任何外部绘图工具名。
+  if (imageRequest) return { promptText: current.text, imageRequest }
 
-  const instructions: string[] = []
-  const turns: Array<{ role: string; text: string }> = []
-  let question = ''
-  for (const item of rawMessages) {
-    if (item === null || typeof item !== 'object') continue
-    const rec = item as Record<string, unknown>
-    const role = String(rec['role'] ?? 'user')
-    if (Array.isArray(rec['content'])) {
-      for (const part of rec['content']) {
-        if (part !== null && typeof part === 'object') {
-          const t = (part as Record<string, unknown>)['type']
-          if (t === 'image_url' || t === 'image' || t === 'input_image') {
-            throw new DoubaoWorkProviderError({
-              message: '豆包工作当前适配器尚未实现图片上传（attachment_block），请改用纯文本或切换到其他供应商',
-              httpStatus: 400,
-              retryable: false,
-              code: 'image_not_supported',
-              category: 'bad_request',
-            })
-          }
-        }
-      }
+  const sections: string[] = []
+  if (!clientContext) {
+    const fmt = doubaoFields(body.response_format)
+    if (fmt.type === 'json_object') sections.push('只输出一个合法 JSON 对象，不加 Markdown。')
+    else if (fmt.type === 'json_schema') {
+      const schema = doubaoFields(fmt.json_schema).schema
+      if (schema !== undefined) sections.push('只输出符合下面 JSON Schema 的 JSON，不加 Markdown：' + JSON.stringify(schema))
     }
-    const text = extractOpenAiMessageText(rec['content'])
-    if (role === 'system' || role === 'developer') {
-      if (text) instructions.push(text)
-    } else {
-      if (role === 'user' && text.trim()) question = text
-      turns.push({ role, text })
-    }
+    if (instructions.length) sections.push('系统指令：\n' + instructions.join('\n'))
   }
-
-  let conversationText = ''
-  if (turns.length === 1 && instructions.length === 0) {
-    conversationText = turns[0]?.text ?? ''
-  } else {
-    const labels: Record<string, string> = { user: '用户', assistant: '助手', tool: '工具' }
-    const sections: string[] = []
-    if (instructions.length > 0) {
-      sections.push(`系统指令：\n${instructions.join('\n')}`)
-    }
-    if (turns.length === 1 && turns[0]?.role === 'user') {
-      sections.push(turns[0].text)
-    } else if (turns.length > 0) {
-      sections.push(turns.map((t) => `${labels[t.role] ?? t.role}：${t.text}`).join('\n\n'))
-    }
-    conversationText = sections.join('\n\n')
-  }
-
-  // 工具桥接 / 结构化输出：上游豆包工作接口不接受原生 tools，必须把协议编进提示词
-  const preamble: string[] = []
-  if (doubaoWorkToolsEnabled(body)) {
-    const specs = buildDoubaoWorkToolSpecs(body)
-    if (specs.length > 0) {
-      preamble.push(DOUBAOWORK_TOOL_INSTRUCTION)
-      preamble.push(`可用工具：${JSON.stringify(specs)}`)
-      const choice = body['tool_choice']
-      const parallel = body['parallel_tool_calls']
-      preamble.push(
-        `当前 tool_choice=${JSON.stringify(choice ?? 'auto')}；parallel_tool_calls=${JSON.stringify(parallel ?? true)}。`
-        + '现在输出下一条 assistant 回复。',
-      )
-    }
-  }
-  const format = body['response_format']
-  if (format !== null && typeof format === 'object') {
-    const fmt = format as Record<string, unknown>
-    if (fmt['type'] === 'json_object') preamble.push('只输出一个合法 JSON 对象，不加 Markdown。')
-    else if (fmt['type'] === 'json_schema' && typeof fmt['json_schema'] === 'object' && fmt['json_schema'] !== null) {
-      const schema = (fmt['json_schema'] as Record<string, unknown>)['schema']
-      if (schema !== undefined) preamble.push(`只输出符合下面 JSON Schema 的 JSON，不加 Markdown：${JSON.stringify(schema)}`)
-    }
-  }
-  return {
-    promptText: preamble.length ? preamble.join('\n') + '\n\n' + conversationText : conversationText,
-    turn: describeDoubaoTurn(question, preamble[0] === DOUBAOWORK_TOOL_INSTRUCTION),
-  }
+  // 仅重放可见对话。旧工具回合留下的孤立用户问题不能冒充新任务。
+  const dialogue = clientContext ? turns.filter((t, i) =>
+    t === current || t.role === 'assistant' || turns[i + 1]?.role === 'assistant') : turns
+  sections.push(dialogue.length === 1 ? current.text
+    : dialogue.map(t => (t.role === 'user' ? '用户：' : '助手：') + t.text).join('\n\n'))
+  return { promptText: sections.join('\n\n'), imageRequest }
 }
 
 /** 构造发往 `/chat/completion` 的豆包工作请求体。 */
@@ -2214,7 +2136,7 @@ export function buildDoubaoWorkChatPayload(
   body: Record<string, unknown>,
 ): { payload: Record<string, unknown>; resolvedModel: string; promptText: string; reasoningLevel: number; turn: DoubaoTurn } {
   const resolvedModel = resolveDoubaoWorkModel(model)
-  const { promptText, turn } = buildDoubaoPrompt(body)
+  const { promptText, imageRequest } = buildDoubaoPrompt(body)
   const localConversationId = 'local_' + crypto.randomUUID().replaceAll('-', '')
   const localMessageId = crypto.randomUUID()
   const started = Date.now()
@@ -2334,7 +2256,7 @@ export function buildDoubaoWorkChatPayload(
 
   return {
     payload, resolvedModel, promptText, reasoningLevel,
-    turn: { ...turn, botId, localConversationId, localMessageId, started },
+    turn: { imageRequest, botId, localConversationId, localMessageId, started },
   }
 }
 
@@ -2755,14 +2677,25 @@ export async function chat(
   credential: ProviderCredential,
   request: ChatRequest,
 ): Promise<Response> {
-  // 纯 Cookie 导入缺服务端设备上下文时，先用 launch 补齐 config.web_id / ttwid
-  await enrichDoubaoWorkContext(credential, request.signal)
+  // 必须在 launch 和创建会话前检查，已知额度墙不能产生任何上游请求。
+  const paused = doubaoQuotaUntil(credential)
+  if (paused) {
+    throw new DoubaoWorkProviderError({
+      code: 'quota_exhausted', category: 'quota_wall', httpStatus: 402, retryable: false,
+      resetsAt: paused, message: doubaoQuotaNotice(paused, credential.extras.doubao_quota_estimated === '1'),
+    })
+  }
+  // 在补齐凭据上下文前拒绝纯工具续跑，避免一次无意义的网络访问。
   const { payload, resolvedModel, promptText, turn } = buildDoubaoWorkChatPayload(
     credential,
     request.model || DOUBAOWORK_DEFAULT_MODEL,
     request.body,
   )
-  const toolMode = doubaoWorkToolsEnabled(request.body)
+  await enrichDoubaoWorkContext(credential, request.signal)
+  if (credential.extras.bot_id) {
+    turn.botId = credential.extras.bot_id
+    doubaoFields(payload.client_meta).bot_id = turn.botId
+  }
 
   const url = `${DOUBAOWORK_BASE_URL}${DOUBAOWORK_CHAT_PATH}?${buildDoubaoWorkQuery(credential).toString()}`
   const connectAbort = new AbortController()
@@ -2842,7 +2775,6 @@ export async function chat(
   let streamEof = false
   let wallProbing = true
   let wallPrefix = ''
-  let wallHitWaitChunks = 0
   let totalOutputText = ''
   let replyText = ''
   const queuedFrames: string[] = []
@@ -2851,7 +2783,6 @@ export async function chat(
     if (!text) return
     totalOutputText += text
     replyText += text
-    if (toolMode) return
     queuedFrames.push(buildOpenAiSseChunk(meta, { content: text }, null))
   }
 
@@ -2876,10 +2807,8 @@ export async function chat(
             wallPrefix += delta.content
             const probe = probeDoubaoWorkQuotaWall(wallPrefix)
             if (probe.wall) {
-              if (probe.awaitingResetTime && wallHitWaitChunks < 4) {
-                wallHitWaitChunks += 1
-                continue
-              }
+              // 日期可能按单字分片。沿用 120 字上限，并在结束帧或 EOF 时完成判定。
+              if (probe.awaitingResetTime) continue
               throw buildDoubaoWorkQuotaWallError(wallPrefix)
             }
             if (!probe.hold) {
@@ -2922,10 +2851,10 @@ export async function chat(
       }
       sseBuffer += decoder.decode(value, { stream: true })
       processAvailableEvents()
-      // 若已命中额度墙且收满后续时间碎片或不再等待，立即抛出
+      // 收到足够的时间信息后立即抛出
       if (wallProbing && wallPrefix) {
         const probe = probeDoubaoWorkQuotaWall(wallPrefix)
-        if (probe.wall && (!probe.awaitingResetTime || wallHitWaitChunks >= 4)) {
+        if (probe.wall && !probe.awaitingResetTime) {
           throw buildDoubaoWorkQuotaWallError(wallPrefix)
         }
       }
@@ -2951,10 +2880,10 @@ export async function chat(
     const format = doubaoFields(request.body.response_format).type
     const allowMarkdown = format !== 'json_object' && format !== 'json_schema'
     const needPicture = allowMarkdown && (parser.images.indicated || turn.imageRequest) && parser.images.needsOriginal
-    if ((turn.title || needPicture) && !request.signal.aborted) {
+    if (needPicture && !request.signal.aborted) {
       const signal = buildTimedSignal(request.signal, 4500)
       try {
-        const message = await finishDoubaoTurn(turn, parser.conversationId, needPicture,
+        const message = await readDoubaoImageReply(turn, parser.conversationId,
           (path, body) => doubaoPostJson(credential, path, body, signal))
         if (message) parser.addReplyImages(message)
       } catch {
@@ -2962,17 +2891,9 @@ export async function chat(
         if (!request.signal.aborted) console.warn('[doubaowork] 无法核实本次会话，保留原始回复')
       }
     }
-    const decoded = toolMode ? decodeDoubaoWorkToolReply(replyText) : undefined
-    const text = decoded?.content ?? replyText
-    if (toolMode && text) out.push(buildOpenAiSseChunk(meta, { content: text }, null))
-    const pictures = allowMarkdown ? parser.images.markdown(text) : ''
+    const pictures = allowMarkdown ? parser.images.markdown(replyText) : ''
     if (pictures) out.push(buildOpenAiSseChunk(meta, { content: pictures }, null))
-
-    const calls = decoded?.toolCalls
-    const finishReason = calls?.length ? 'tool_calls' : 'stop'
-    if (calls?.length) {
-      out.push(buildOpenAiSseChunk(meta, { tool_calls: calls.map((call, index) => ({ index, ...call })) }, null))
-    }
+    const finishReason = 'stop'
     const promptTokens = parser.reportedPromptTokens ?? estimateTokens(promptText)
     const completionTokens = estimateTokens(totalOutputText)
     const usage: DoubaoUsage = {

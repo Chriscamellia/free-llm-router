@@ -53,7 +53,7 @@ import {
   type AggregatedCompletion,
 } from './stream.js'
 import { handleChatCompletions } from './server.js'
-import { buildWebToolContext, detectServerWebTools, lastUserTextFromResponses } from './web-tools.js'
+import { buildWebToolContext, detectServerWebTools, doubaoNativeOnly, lastUserTextFromResponses } from './web-tools.js'
 import type { Env } from '../env.js'
 
 // ─────────────────────────── 请求侧 ───────────────────────────
@@ -1712,6 +1712,17 @@ export async function handleResponses(
 
   const model = nonEmptyString(body.model)
   if (model === undefined) return { response: errorJson('model 必填') }
+
+  if (doubaoNativeOnly(model, ctx)) {
+    if (Array.isArray(body.tools) && body.tools.length) {
+      delete body.instructions
+      if (Array.isArray(body.input)) body.input = body.input.filter(item =>
+        !isObject(item) || (item.role !== 'system' && item.role !== 'developer'))
+    }
+    delete body.tools
+    body.tool_choice = 'none'
+    body.parallel_tool_calls = false
+  }
 
   let toolMeta: ResponsesToolMeta
   let chatBody: Record<string, unknown>

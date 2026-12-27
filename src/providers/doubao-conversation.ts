@@ -8,22 +8,11 @@ export interface DoubaoTurn {
   localConversationId: string
   localMessageId: string
   started: number
-  title: string
   imageRequest: boolean
 }
 
-/** 提取 WorkBuddy 的实际提问。此处只生成会话元数据，发送给模型的系统指令和工具定义保持原样。 */
-export function describeDoubaoTurn(text: string, hasToolPrompt: boolean): Pick<DoubaoTurn, 'title' | 'imageRequest'> {
-  const tag = '<user_query>'
-  const start = text.lastIndexOf(tag)
-  const end = text.indexOf('</user_query>', start + tag.length)
-  const query = (start >= 0 && end > start ? text.slice(start + tag.length, end) : text).trim()
-  const imageRequest = /(?:生成|生图|画|绘|制作|做|出|改|重[画绘]|换).{0,24}(?:[张幅图画照]|头像|壁纸|海报|插图)|^(?:请|帮我|给我|再)*画|(?:draw|paint)\b|(?:create|generate|make|render).{0,36}(?:image|photo|picture|illustration|artwork)/i.test(query.slice(0, 480))
-  const first = query.split(/[\r\n]/, 1)[0]?.replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/g, ' ').trim() ?? ''
-  // 不从 XML 上下文、工具日志或明显包含凭据/本机路径的文字生成侧栏标题。
-  const unsafe = /^(?:[<[{]|工具传输协议|系统指令|可用工具|tool_calls)|https?:\/\/|[a-z]:[\\/]|(?:\/Users\/|\/home\/)|[\w.+-]+@[\w.-]+|(?:bearer\s|sk-|[a-z0-9_-]{24,}|(?:密钥|密码|token|cookie|api[_ -]?key)\s*[:=：])/i
-  const title = hasToolPrompt && first && !unsafe.test(first) ? Array.from(first.slice(0, 128)).slice(0, 28).join('').trim() : ''
-  return { title, imageRequest }
+export function isDoubaoImageRequest(query: string): boolean {
+  return /(?:生成|画|绘|制作|做|出|改|换|来).{0,24}(?:[张幅图画照]|头像|壁纸|海报|插图)|生图|^(?:请|帮我|给我|再)*画|(?:draw|paint)\b|(?:create|generate|make|render).{0,36}(?:image|photo|picture|illustration|artwork)/i.test(query.slice(0, 480))
 }
 
 function conversationId(value: unknown): string {
@@ -70,21 +59,12 @@ async function readReply(turn: DoubaoTurn, id: string, post: Post): Promise<Fiel
   return messages.find(m => Number(m.user_type) === 2 && m.reply_id === question.message_id)
 }
 
-/** 只处理本请求新建且已核实的会话。两个可选操作互不依赖，失败不破坏已成功的流。 */
-export async function finishDoubaoTurn(
-  turn: DoubaoTurn, streamId: string, needPicture: boolean, post: Post,
+// 只读本次请求的生成图，永远不改名、不写历史、不按最新一条猜测归属。
+export async function readDoubaoImageReply(
+  turn: DoubaoTurn, streamId: string, post: Post,
 ): Promise<Fields | undefined> {
-  if ((!turn.title && !needPicture) || !turn.localConversationId || !turn.localMessageId) return
+  if (!turn.localConversationId || !turn.localMessageId) return
   const conversation = await lookup(turn, streamId, post)
   if (!conversation) return
-  const id = conversationId(conversation.conversation_id)
-  const name = typeof conversation.name === 'string' ? conversation.name.trim() : undefined
-  const rename = turn.title && name !== undefined && /^(?:工具传输协议(?:说明|介绍|详解|解析|规范)?)?$/.test(name)
-  const [image, title] = await Promise.allSettled([
-    needPicture ? readReply(turn, id, post) : undefined,
-    rename ? post('/alice/conversation/update', { conversation_id: id, bot_id: turn.botId, name: turn.title }) : undefined,
-  ])
-  if (title.status === 'rejected') console.warn('[doubaowork] 更新本次会话标题失败')
-  if (image.status === 'rejected') console.warn('[doubaowork] 读取本次生成图片失败')
-  return image.status === 'fulfilled' ? image.value : undefined
+  return readReply(turn, conversationId(conversation.conversation_id), post)
 }

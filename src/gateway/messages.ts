@@ -39,7 +39,7 @@ import {
   type AggregatedCompletion,
 } from './stream.js'
 import { handleChatCompletions } from './server.js'
-import { buildWebToolContext, detectServerWebTools, lastUserText } from './web-tools.js'
+import { buildWebToolContext, detectServerWebTools, doubaoNativeOnly, lastUserText } from './web-tools.js'
 import type { Env } from '../env.js'
 
 // ─────────────────────────── 类型与基础工具 ───────────────────────────
@@ -1384,6 +1384,12 @@ export async function handleMessages(
   const model = nonEmptyString(body.model)
   if (model === undefined) {
     return { response: anthropicErrorJson('model 必填', 400, 'invalid_request_error') }
+  }
+
+  if (doubaoNativeOnly(model, ctx)) {
+    if (Array.isArray(body.tools) && body.tools.length) delete body.system
+    delete body.tools
+    delete body.tool_choice
   }
 
   // 客户端声明了托管网页工具时，网关先执行一次预检索并注入上下文；

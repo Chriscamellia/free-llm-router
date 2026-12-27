@@ -2,7 +2,7 @@
  * DoubaoWork（豆包工作）供应商单元测试。
  *
  * 覆盖：纯 Web Standard 红线、只读签到红线、凭据解析、纯 HTTP 扫码登录与白名单/2156/2035、
- * 动态目录与 SSR 解析、工具桥接、SSE 10040/10000 分离与 usage、额度墙拦截、错误码分流、余额聚合与只读签到、STREAM_ERROR。
+ * 动态目录与 SSR 解析、原生对话、SSE 10040/10000 分离与 usage、额度墙拦截、错误码分流、余额聚合与只读签到、STREAM_ERROR。
  */
 
 import { test } from 'node:test'
@@ -25,8 +25,6 @@ import {
   mapDoubaoWorkReasoningLevel,
   parseDoubaoWorkModels,
   parseDoubaoWorkSsrModels,
-  decodeDoubaoWorkToolReply,
-  DOUBAOWORK_TOOL_INSTRUCTION,
   parseDoubaoWorkResetAt,
   probeDoubaoWorkQuotaWall,
   classifyDoubaoWorkError,
@@ -377,63 +375,32 @@ test('DoubaoWork: 动态模型目录解析、8 模型兜底表、别名映射与
   )
 })
 
-test('DoubaoWork: 工具桥接（tools → 提示协议 → JSON 解析为 OpenAI tool_calls）', async () => {
-  assert.ok(DOUBAOWORK_TOOL_INSTRUCTION.includes('tool_calls'))
-  const parsed = decodeDoubaoWorkToolReply(
-    '好的，我来调用：\n```json\n{"content":"","tool_calls":[{"name":"get_weather","arguments":{"city":"北京"}}]}\n```',
-  )
-  assert.ok(parsed !== undefined)
-  assert.equal(parsed!.toolCalls.length, 1)
-  assert.equal(parsed!.toolCalls[0]!.function.name, 'get_weather')
-  assert.deepEqual(JSON.parse(parsed!.toolCalls[0]!.function.arguments), { city: '北京' })
-  // 普通正文原样（不误判）
-  assert.equal(decodeDoubaoWorkToolReply('你好，这是一段普通回答'), undefined)
-  // 包裹成 {"content":"..."} 的普通回答也被拆出正文
-  const wrapped = decodeDoubaoWorkToolReply('{"content":"你好"}')
-  assert.equal(wrapped?.content, '你好')
-  assert.equal(wrapped?.toolCalls.length, 0)
-
-  // 真实 chat() 路径：带 tools 时必须把工具指令注入提示词，并输出 tool_calls 帧
-  const cred = parseDoubaoWorkCredential({
-    provider: 'doubaowork',
-    cookie: 'sessionid=s_tool; passport_csrf_token=csrf_tool',
-    context_resolved: '1',
-  })
-  let capturedPrompt = ''
-  let capturedBody: Record<string, unknown> = {}
-  const sse = [
-    'event: STREAM_CHUNK\ndata: {"message_id":"m1","patch_op":[{"patch_object":1,"patch_type":2,"patch_value":{"content_block":[{"block_id":"b1","block_type":10000,"content":{"text_block":{"text":"{\\"content\\":\\"\\",\\"tool_calls\\":[{\\"name\\":\\"get_weather\\",\\"arguments\\":{\\"city\\":\\"北京\\"}}]}"}}}]}}]}\n\n',
-    'event: SSE_REPLY_END\ndata: {"end_type":3}\n\n',
-  ]
-  const res = await withMockFetch(
-    async (url, init) => {
-      if (url.includes('/alice/user/launch')) return new Response('{"code":0,"data":{}}', { status: 200 })
-      capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
-      const option = capturedBody['option'] as Record<string, unknown>
-      const msgs = capturedBody['messages'] as Array<Record<string, unknown>>
-      const blocks = msgs[0]?.['content_block'] as Array<Record<string, unknown>>
-      const content = blocks?.[0]?.['content'] as Record<string, unknown>
-      capturedPrompt = String((content['text_block'] as Record<string, unknown>)['text'] ?? '')
-      return new Response(makeSseStream(sse), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+test('DoubaoWork: 客户端提供工具也只发送用户原文，模型的 JSON 不能启动客户端工具', async () => {
+  const cred = parseDoubaoWorkCredential('sessionid=<placeholder>')
+  cred.extras.context_resolved = '1'
+  const reply = JSON.stringify({ content: '', tool_calls: [{ name: 'test_draw', arguments: {} }] })
+  const data = { message: { user_type: 2, content_block: [{ block_type: 10000, content: { text: reply } }] } }
+  const events = 'event: FULL_MSG_NOTIFY\ndata: ' + JSON.stringify(data) + '\n\nevent: SSE_REPLY_END\ndata: {}\n\n'
+  const calls: string[] = []
+  const output = await withMockFetch(async (url, init) => {
+    calls.push(new URL(url).pathname)
+    const sent = JSON.parse(String(init?.body))
+    assert.equal(sent.messages[0].content_block[0].content.text_block.text, '北京天气如何')
+    assert.doesNotMatch(JSON.stringify(sent), /test_draw|工具传输协议|可用工具|tool_choice|tool_calls|上下文示例/)
+    return new Response(makeSseStream([events]), { headers: { 'content-type': 'text/event-stream' } })
+  }, async () => readStreamText(await doubaoworkProvider.chat(cred, {
+    model: 'deepseek-v4.1-flash',
+    body: {
+      messages: [{ role: 'system', content: '上下文示例' }, { role: 'user', content: '北京天气如何' }],
+      tools: [{ type: 'function', function: { name: 'test_draw', parameters: { type: 'object' } } }],
+      tool_choice: 'required', stream: true,
     },
-    () =>
-      doubaoworkProvider.chat(cred, {
-        model: 'deepseek-v4.1-flash',
-        body: {
-          messages: [{ role: 'user', content: '北京天气如何' }],
-          tools: [{ type: 'function', function: { name: 'get_weather', description: '查天气', parameters: { type: 'object', properties: { city: { type: 'string' } } } } }],
-          tool_choice: 'auto',
-          stream: true,
-        },
-        signal: new AbortController().signal,
-      }),
-  )
-  assert.ok(capturedPrompt.includes('工具传输协议'))
-  assert.ok(capturedPrompt.includes('get_weather'))
-  const raw = await readStreamText(res)
-  assert.match(raw, /"tool_calls":\[\{"index":0,"id":"call_/ )
-  assert.match(raw, /"finish_reason":"tool_calls"/)
-  assert.match(raw, /"name":"get_weather"/)
+    signal: new AbortController().signal,
+  })))
+  assert.deepEqual(calls, ['/chat/completion'])
+  const frames = output.split('\n').filter(l => l.startsWith('data: {')).map(l => JSON.parse(l.slice(6)))
+  assert.ok(frames.every(f => !f.choices[0].delta.tool_calls))
+  assert.equal(frames.at(-2).choices[0].finish_reason, 'stop')
 })
 
 test('DoubaoWork: SSE 精确分离 block_type 10040 (思考) 与 10000 (正文)，尾部 usage 帧带空 delta 不发 choices:[]', async () => {
@@ -546,7 +513,7 @@ test('🔴 DoubaoWork: HTTP 200 正文额度墙前缀拦截、UTC+8 恢复时间
   const notWall = probeDoubaoWorkQuotaWall('预计明天 08:30 恢复后可以继续做这件事，建议先备份')
   assert.equal(notWall.wall, false)
 
-  // 3. 真实流式场景：HTTP 200 分片吐出额度墙 → 中止流并抛 429 retryable=true + resetsAt
+  // 3. 真实流式场景：HTTP 200 分片吐出额度墙 → 中止流并抛 429 retryable=false + resetsAt
   const cred = parseDoubaoWorkCredential('sessionid=s_wall')
   let canceled = false
   const wallStream = new ReadableStream<Uint8Array>({
@@ -589,7 +556,7 @@ test('🔴 DoubaoWork: HTTP 200 正文额度墙前缀拦截、UTC+8 恢复时间
     (err: unknown) => {
       assert.ok(err instanceof DoubaoWorkProviderError)
       assert.equal(err.httpStatus, 429)
-      assert.equal(err.retryable, true)
+      assert.equal(err.retryable, false)
       assert.equal(err.category, 'quota_wall')
       assert.ok(err.resetsAt !== undefined && err.resetsAt > 0, '必须解析出 resetsAt')
       assert.ok(err.message.includes('UTC+8'), '错误信息中应含 UTC+8 恢复时刻')

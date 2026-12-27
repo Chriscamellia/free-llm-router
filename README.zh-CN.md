@@ -125,6 +125,8 @@ Node 可通过 `node start-local.mjs --no-open` 启动。Workers 需要先执行
 
 Gemini、魔搭和 OpenCode 原生 API Key 也可在「编辑账号」中多选模型。调用时使用对应的供应商前缀，例如 `gemini/auto`。未配置默认项时沿用该渠道原有规则，扫码或网页登录账号的设置不变。
 
+豆包工作只用文本对话和豆包原生生图。路由器会移除 WorkBuddy 工具、执行结果和工作区提示，不会调用 WorkBuddy 的绘图工具。豆包返回的图片以 Markdown 显示，有原图时附原图链接。上游明确提示额度耗尽后，路由器返回 HTTP 402，在上游给定的恢复时间前拦截该账号的后续请求。若没有可靠恢复时间，先暂停五分钟。
+
 豆包工作刷新余额时，如果上游未提供额度窗口或次数卡，面板显示「未返回明细」。这种结果不会写入零余额采样。
 
 > 本地和云端各自保存数据。已配对时，账号、模型配置和子密钥随本地服务运行双向同步，离线改动在重连后补齐。模型调用和用量统计各自独立。升级时请保留各自的配置和数据库，并用合并后的源码构建。
@@ -203,7 +205,7 @@ CN_UPSTREAM_PROXY=http://127.0.0.1:18118
 |---|---|---|
 | **WorkBuddy / Buddy / 网关 / 小浣熊** | [`niyouqianma/workbuddy2api-hub`](https://github.com/niyouqianma/workbuddy2api-hub) | 已同步至 `v2.8.1`（2026-12-20）：`5.11.7` 国际版头、`11-128` 三阶抢救、`6004` 降级链、小浣熊 `v1.3.0` + `box-agent`（对话头剥离设备 ID、Kimi-K3 采样约束、`200009`/`1000007`/`100041`、0 分账单跳过）、CodeArts CloudWAF/参数/`top_p` 护栏、`/v1/messages` 顶层 `effort` + `adaptive` 思考、裸 `cch=` 清洗 |
 | **多供应商核心母本** | [`iJetLi/dsh-providers-hub`](https://github.com/iJetLi/dsh-providers-hub) | 已同步至 2026-12-20：LobsterAI `40302` 受限隔离与续期 singleflight、Raccoon `iam/confirm`、ZCode `4.2.0` + CDN `GLM-5.4`、Qoder `1.1.79`、CodeArts UA/DPoP/TM 错误码、TRAE `session_id`/tools/`4011`、MiniMax `page_size=100`、ModelScope `.ai` 与僵尸模型过滤、OpenCode `/inference`、Cline 与 Loomy 更新 |
-| **字节豆包工作（DoubaoWork）** | [`niyouqianma/doubaowork2api`](https://github.com/niyouqianma/doubaowork2api)<br>[`miaocell/magpie-doubao-work-auth`](https://github.com/miaocell/magpie-doubao-work-auth)<br>[`yyydsz/doubao2api`](https://github.com/yyydsz/doubao2api) | 已同步至 2026-12-17：Cookie 导入默认 web 档（`aid=497858`）、扫码 `2156` 频控可重试、`launch` 补齐 `web_id`/`ttwid`、`brief_list` + `/chat/` SSR `modeSelectData` 目录、工具调用桥接、SSE `10040/10000` 分离、HTTP 200 额度墙拦截、三接口额度聚合、只读签到（`requiresManual`） |
+| **字节豆包工作（DoubaoWork）** | [`niyouqianma/doubaowork2api`](https://github.com/niyouqianma/doubaowork2api)<br>[`miaocell/magpie-doubao-work-auth`](https://github.com/miaocell/magpie-doubao-work-auth)<br>[`yyydsz/doubao2api`](https://github.com/yyydsz/doubao2api) | 已同步至 2026-12-17：Cookie 导入默认 web 档（`aid=497858`）、扫码 `2156` 频控可重试、`launch` 补齐 `web_id`/`ttwid`、`brief_list` + `/chat/` SSR `modeSelectData` 目录、纯文本对话与原生图片回传、SSE `10040/10000` 分离、HTTP 200 额度墙拦截、三接口额度聚合、只读签到（`requiresManual`） |
 | **阿里 Qoder / QoderCN** | [`shuishuipingan/qoder2api-hub`](https://github.com/shuishuipingan/qoder2api-hub)<br>[`EchoPing07/Qoder-2API-Go`](https://github.com/EchoPing07/Qoder-2API-Go)<br>[`Zhengyuuuui/qoder2api`](https://github.com/Zhengyuuuui/qoder2api) | 已同步至 2026-12-17：`112`/`pricingUrl` 归额度族（不再误触发续期）、排队预算 300s 且不封顶单次等待、`Cosy-Version: 0.4.8`、国际版最小机器头重试 + 国内版 `/daily-check-in` 兜底 |
 | **智谱 ZCode** | [`dengyie/zcode2api`](https://github.com/dengyie/zcode2api)<br>[`D3-vin/Zcode2Api`](https://github.com/D3-vin/Zcode2Api) | `v2.7.96` / `v1.1.5`（2026-12-16）：`4.2.0` 三段版本、CDN `GLM-5.4`、`3012` 分类 |
 | **华为云 CodeArts** | [`HITZY2002/codearts2api`](https://github.com/HITZY2002/codearts2api)<br>[`hulibuld/dsh-get-it-for-free`](https://github.com/hulibuld/dsh-get-it-for-free) | `2026-12-20`：活动 ID `34`、`deepseek-v4.1-flash-1017`、`maas_type: benefit` 回退、CloudWAF/参数/`top_p` 护栏 |
