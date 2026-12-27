@@ -1,0 +1,131 @@
+@import 'tailwindcss';
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-popover: var(--popover);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-danger: var(--danger);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', ui-sans-serif, system-ui, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif;
+  --font-mono: 'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace;
+}
+
+:root {
+  --ease-fluid: cubic-bezier(0.22, 1, 0.36, 1);
+  --background: #F5F5F7;
+  --foreground: #1D1D1F;
+  --card: #FFFFFF;
+  --popover: #FFFFFF;
+  --muted: #ECECEF;
+  --muted-foreground: #6E6E73;
+  --border: rgba(0, 0, 0, 0.06);
+  --input: rgba(0, 0, 0, 0.09);
+  --ring: #0071E3;
+  --primary: #0071E3;
+  --primary-foreground: #FFFFFF;
+  --accent: rgba(0, 113, 227, 0.09);
+  --accent-foreground: #0071E3;
+  --sidebar: #FAFAFC;
+  --success: #30D158;
+  --warning: #FF9F0A;
+  --danger: #FF453A;
+  --chart-1: #0071E3;
+  --chart-2: #30D158;
+}
+
+.dark {
+  --background: #09090B;
+  --foreground: #EDEDEF;
+  --card: #121215;
+  --popover: #16161A;
+  --muted: #1A1A1F;
+  --muted-foreground: #8E8E93;
+  --border: rgba(255, 255, 255, 0.07);
+  --input: rgba(255, 255, 255, 0.11);
+  --ring: #0A84FF;
+  --primary: #0A84FF;
+  --primary-foreground: #FFFFFF;
+  --accent: rgba(10, 132, 255, 0.15);
+  --accent-foreground: #409CFF;
+  --sidebar: #0D0D10;
+  --success: #30D158;
+  --warning: #FF9F0A;
+  --danger: #FF453A;
+  --chart-1: #0A84FF;
+  --chart-2: #30D158;
+}
+
+@keyframes view-enter {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+  html {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    font-optical-sizing: auto;
+  }
+  body {
+    @apply bg-background text-foreground font-sans text-sm;
+  }
+  ::selection {
+    background: color-mix(in oklab, var(--primary) 22%, transparent);
+  }
+}
+
+@utility tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@utility view-transition {
+  animation: view-enter 150ms var(--ease-fluid);
+}
+
+@utility glass-surface {
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .view-transition {
+    animation: none !important;
+  }
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .glass-surface {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+}

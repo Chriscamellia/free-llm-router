@@ -1,0 +1,6 @@
+# 镜像只需要构建后的 Node 服务，其他文件都不进入构建上下文。
+**
+!dist/
+dist/*
+!dist/server.mjs
+!Dockerfile

@@ -1,0 +1,772 @@
+/**
+ * Node.js HTTP 服务入口（适配 VPS / Linux 生产环境）。
+ *
+ * ## 职责与特性
+ *
+ * 1. **全链路 Web 标准桥接**：将 Node.js `http.IncomingMessage` 转换为 Web 标准 `Request`，
+ *    无缝交给 `src/index.ts` 的 `fetch` 路由器处理。
+ * 2. **零拷贝响应流式透传**：通过 `Readable.fromWeb(stream).pipe(res)` 直通 SSE 响应，
+ *    完美适配长文本推理、流式思考和工具调用，杜绝缓冲与截断。
+ * 3. **客户端断连即时传递**：监听连接关闭事件并触发 `AbortSignal`，防止客户端取消时上游无效空跑。
+ * 4. **后台常驻 Cron 定时任务**：模拟 Cloudflare Cron Triggers，默认每整点分发任务，
+ *    并在服务启动时自动从 SQLite 恢复未结任务（Alarm）。
+ * 5. **优雅停机（Graceful Shutdown）**：捕获 SIGINT/SIGTERM，平稳关闭 HTTP 连接并落盘 SQLite。
+ * 6. **面板静态资源 gzip**：Workers 由 Cloudflare 边缘自动压缩，Node 直连时没人压 ——
+ *    主 bundle 约 500 KB，gzip 后约 160 KB。只压 `/panel/*` 的 200 响应并按路径缓存
+ *   （内容在进程内不变）；API 与 SSE 一律原样透传（压缩会缓冲流式输出）。
+ */
+
+import http from 'node:http'
+import { Readable } from 'node:stream'
+import { gzipSync } from 'node:zlib'
+import {
+  resolveWarmStartBalance,
+  WARM_START_DELAY_MS,
+  WARM_START_GAP_MS,
+  WARM_START_STALE_MS,
+  type Env,
+} from '../env.js'
+import { createNodeRuntime } from './env.js'
+import { windowsCatalogProxy } from './catalog-proxy.js'
+import { installUpstreamProxies, redactProxyUrl, type InstalledUpstreamProxies } from './cn-proxy.js'
+import worker, { warmBuddyCatalogs, invalidateReplicaCaches, checkWarmBalanceEligibility, executeAccountBalanceRefresh } from '../index.js'
+
+import { hasReplica, startReplica } from './sync.js'
+
+export interface ServerOptions {
+  port?: number
+  host?: string
+  databasePath?: string
+  autoCron?: boolean
+  /** 启动后是否触发一次温和余额预热（默认跟随 `WARM_START_BALANCE` 环境变量，仅在 `autoCron: true` 时生效）。 */
+  warmStartBalance?: boolean
+  /** 启动温和预热的初始等待毫秒数（默认 `WARM_START_DELAY_MS` = 20000ms，单测可覆写）。 */
+  warmStartDelayMs?: number
+  /** 启动温和预热的账号间串行间隔毫秒数（默认 `WARM_START_GAP_MS` = 2000ms，单测可覆写）。 */
+  warmStartGapMs?: number
+  /** 是否信任反向代理追加的 `X-Forwarded-For`（见 {@link resolveClientIp}）。 */
+  trustProxy?: boolean
+  /** 本地桌面模式（精简 VPS 横幅并启用控制台友好退出）。 */
+  localMode?: boolean
+}
+
+export interface WarmBalanceSweepOptions {
+  /** 每两个账号之间的串行间隔毫秒数（默认 2000ms）。 */
+  gapMs?: number
+  /** 距上次余额采样超过该时长才刷新（默认 15 分钟）。 */
+  staleMs?: number
+  /** 当前时钟函数（便于单测确定性断言）。 */
+  now?: () => number
+  /** 停机信号（触发时立即中断等待与在途网络请求）。 */
+  signal?: AbortSignal
+  /** 停机状态探针。 */
+  isStopped?: () => boolean
+}
+
+export interface WarmBalanceSweepResult {
+  refreshed: number
+  failed: number
+  skipped: number
+  aborted: boolean
+}
+
+/** 可被 `AbortSignal` 立即唤醒的温和延时，且 `unref()` 绝不阻止进程退出。 */
+function interruptibleSleep(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false)
+  if (ms <= 0) return Promise.resolve(true)
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve(false)
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve(true)
+    }, ms)
+    timer.unref?.()
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+/**
+ * 启动后账号余额错峰温和预热（`warm_sweep`，对标 `v2.2.2` PR #21）。
+ *
+ * 仅针对池内启用（`!disabled && !needsRelogin`）、非静态 API Key、且距上次余额采样超过
+ * `staleMs`（默认 15 分钟）的账号，按每号间隔 `gapMs`（默认 2 秒）串行刷新一次余额快照；
+ * 遇到停机或 `signal` 中止立即中断，绝不阻塞 HTTP 启动或挂死退出流程。
+ */
+export async function runWarmBalanceSweep(
+  env: Env,
+  options: WarmBalanceSweepOptions = {},
+): Promise<WarmBalanceSweepResult> {
+  if (!resolveWarmStartBalance(env)) {
+    return { refreshed: 0, failed: 0, skipped: 0, aborted: false }
+  }
+  const gapMs = Math.max(0, options.gapMs ?? WARM_START_GAP_MS)
+  const staleMs = Math.max(0, options.staleMs ?? WARM_START_STALE_MS)
+  const nowFn = options.now ?? Date.now
+  const isStopped = (): boolean => Boolean(options.isStopped?.()) || Boolean(options.signal?.aborted)
+
+  if (isStopped()) {
+    return { refreshed: 0, failed: 0, skipped: 0, aborted: true }
+  }
+
+  let refreshed = 0
+  let failed = 0
+  let skipped = 0
+  let attempted = 0
+
+  const disabledProviders = new Set<string>()
+  try {
+    const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+    for (const id of (await cnPool.getProviderSettings()).disabled) disabledProviders.add(id)
+  } catch {
+    // ignore
+  }
+
+  for (const realm of ['cn', 'global'] as const) {
+    if (isStopped()) return { refreshed, failed, skipped, aborted: true }
+    const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+    const snapshotNow = nowFn()
+    const accounts = await pool.listAccounts(realm, snapshotNow)
+
+    for (const account of accounts) {
+      if (isStopped()) return { refreshed, failed, skipped, aborted: true }
+      const providerId = account.provider ?? 'buddy'
+      if (disabledProviders.has(providerId)) {
+        skipped += 1
+        continue
+      }
+
+      const samples = Array.isArray(account.samples) ? account.samples : []
+      const lastSampleAt = samples.length > 0 ? (samples[samples.length - 1]?.at ?? 0) : 0
+      if (lastSampleAt > 0 && nowFn() - lastSampleAt <= staleMs) {
+        skipped += 1
+        continue
+      }
+
+      const eligible = await checkWarmBalanceEligibility(env, pool, account)
+      if (eligible === undefined) {
+        skipped += 1
+        continue
+      }
+
+      if (attempted > 0 && gapMs > 0) {
+        const slept = await interruptibleSleep(gapMs, options.signal)
+        if (!slept || isStopped()) {
+          return { refreshed, failed, skipped, aborted: true }
+        }
+      }
+      if (isStopped()) return { refreshed, failed, skipped, aborted: true }
+
+      attempted += 1
+      const outcome = await executeAccountBalanceRefresh(eligible, nowFn(), {
+        signal: options.signal,
+        logTag: 'warm',
+      })
+      if (isStopped()) return { refreshed, failed, skipped, aborted: true }
+      if (outcome.ok) refreshed += 1
+      else failed += 1
+    }
+  }
+
+  if (refreshed + failed > 0) {
+    console.log(`🔥 [WarmSweep] 启动余额温和预热完成：刷新 ${refreshed} / 失败 ${failed} / 跳过 ${skipped}`)
+  }
+  return { refreshed, failed, skipped, aborted: false }
+}
+
+/**
+ * 解析布尔型环境变量：`false/0/no/off` 为关，`true/1/yes/on` 为开，未设或其他值取默认。
+ *
+ * ⚠️ 此前 `AUTO_TASK_CRON` 只认字面量 `false`，写成 `0`、`no`、`False` 都会被当成「开启」，
+ * 与用户的意图正好相反。
+ */
+export function envFlag(raw: string | undefined, fallback: boolean): boolean {
+  const v = (raw ?? '').trim().toLowerCase()
+  if (['false', '0', 'no', 'off'].includes(v)) return false
+  if (['true', '1', 'yes', 'on'].includes(v)) return true
+  /**
+   * 🔴 **写错要出声**（2026-10-21 审查补，配置健壮性专项）。
+   *
+   * 原来是静默回落：`TRUST_PROXY=ture`（漏个字母）→ 当成没设 → `false`。
+   * 而 `TRUST_PROXY` 一错，反代下 `CF-Connecting-IP` 恒为反代 IP
+   * ⇒ 子密钥的「来源 IP 白名单」把**所有**请求拒掉，用户只看到「密钥无效」。
+   *
+   * 区分「没设」（`undefined` / 空串，正常）与「设了但不认识」（多半是拼错）。
+   */
+  if (v !== '' && !['undefined', 'null'].includes(v)) {
+    console.warn(
+      `⚠️ [配置] 布尔开关的值 ${JSON.stringify(raw)} 不是 true/false，已按默认 ${fallback} 处理` +
+        `（支持：true/1/yes/on、false/0/no/off）`,
+    )
+  }
+  return fallback
+}
+
+/**
+ * 确定客户端真实 IP，写进 `CF-Connecting-IP` 交给业务层（`gateway/authz.ts` 只认这个头）。
+ *
+ * ## ⚠️ 为什么必须由这里重写
+ *
+ * 在 Cloudflare 上，`CF-Connecting-IP` 由边缘强制覆盖，客户端伪造不了；
+ * 但 Node 直接对外时，它只是一个**普通请求头**。原先原样透传 ⇒
+ * 任何人带上 `CF-Connecting-IP: <白名单 IP>` 就能绕过子密钥的来源 IP 限制；
+ * 而正常走 nginx / Caddy 反代的请求又不带这个头 ⇒ IP 为空，白名单把所有人都拒掉。
+ *
+ * ## 规则
+ *
+ * - 默认：用 TCP 连接的对端地址（不可伪造）；
+ * - `TRUST_PROXY=true`（前面有自己的反代）：取 `X-Forwarded-For` **最右边**一项 ——
+ *   那是你的反代追加的真实对端地址；左边的项客户端可以随便写，不能信。
+ */
+export function resolveClientIp(
+  remoteAddress: string | undefined,
+  forwardedFor: string | string[] | undefined,
+  trustProxy: boolean,
+): string {
+  const normalize = (ip: string): string => {
+    const t = ip.trim()
+    return t.startsWith('::ffff:') ? t.slice(7) : t
+  }
+  if (trustProxy && forwardedFor !== undefined) {
+    const joined = Array.isArray(forwardedFor) ? forwardedFor.join(',') : forwardedFor
+    const parts = joined.split(',').map((p) => p.trim()).filter((p) => p !== '')
+    const last = parts[parts.length - 1]
+    if (last !== undefined) return normalize(last)
+  }
+  return normalize(remoteAddress ?? '')
+}
+
+/**
+ * 对 SSE 响应立即刷出响应头并关闭 Nagle 算法。
+ *
+ * ## 为什么
+ * Node 的 `Readable.fromWeb(body).pipe(res)` 要等**第一块数据**到达才真正写出响应头。
+ * 而模型在「长思考」阶段可能十几秒都没有任何数据帧：客户端 / 反代 / 本地代理
+ * 在这段时间里看不到任何响应头与字节，容易触发各自的空闲/响应头超时。
+ *
+ * 先 `flushHeaders()` 把 `200 + text/event-stream` 立刻发出去，再配合
+ * `streamResponse` 的空闲 `: keepalive` 注释帧，保证等待期间连接上持续有字节。
+ */
+export function prepareSseResponse(res: http.ServerResponse, headers: Headers): void {
+  const contentType = headers.get('content-type') ?? ''
+  if (!contentType.toLowerCase().includes('text/event-stream')) return
+  try {
+    res.socket?.setNoDelay(true)
+  } catch {
+    // 某些测试桩/已关闭 socket 上忽略
+  }
+  res.flushHeaders()
+}
+
+/** 严格解析 `PORT`：只接受 1..65535 的纯十进制整数，非法即报错退出。 */
+function strictPort(raw: string | undefined): number {
+  const t = (raw ?? '').trim()
+  if (t === '') return 11451
+  if (!/^\d+$/.test(t)) {
+    throw new Error(
+      `PORT 配置非法：${JSON.stringify(raw)}。只接受 1-65535 的十进制整数（不接受 0x / 1e / 小数 / 多余字符）。`,
+    )
+  }
+  const n = Number(t)
+  if (!Number.isInteger(n) || n < 1 || n > 65535) {
+    throw new Error(`PORT 超出范围：${JSON.stringify(raw)}。只接受 1-65535。`)
+  }
+  return n
+}
+
+/** 进程级兜底是否已安装（只装一次，见 `startServer` 内的说明）。 */
+let unhandledGuardInstalled = false
+
+// 直接运行入口判定（node src/server/index.js 或打包后的 node dist/server.mjs）
+const isDirectRun =
+  !process.argv[1]?.includes('.test.') &&
+  (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}` ||
+    process.argv[1]?.endsWith('server.mjs') ||
+    process.argv[1]?.endsWith('server.js'))
+
+export function startServer(options: ServerOptions = {}) {
+  /**
+   * 🔴 **端口不能走 `parseInt`**（2026-10-21 审查补，配置健壮性专项）。
+   *
+   * `Number.parseInt` 是宽松的：`PORT=0x1f` → `0`（**随机端口**，容器映射对不上，
+   * 表现为「服务没起来」）、`PORT=1e3` → `1`（真去绑 1 端口）、
+   * `PORT=abc` → `NaN` → 在 `listen()` 里抛 `ERR_SOCKET_BAD_PORT`，
+   * 报错里**一个字都没提 PORT**。这是唯一一个不在 `Env` 里、也没走统一解析的数值配置。
+   *
+   * 端口**没有安全的回落方向**（随便换一个都连不上），故非法时直接报错退出。
+   */
+  const port = options.port ?? strictPort(process.env.PORT)
+  const host = options.host ?? process.env.HOST ?? '0.0.0.0'
+  const requestedCron = options.autoCron ?? envFlag(process.env.AUTO_TASK_CRON, true)
+  const trustProxy = options.trustProxy ?? envFlag(process.env.TRUST_PROXY, false)
+  const localMode = options.localMode ?? envFlag(process.env.LOCAL_MODE, false)
+
+  /**
+   * 🔴 **进程级未捕获异常兜底**（2026-10-21 审查补，并发专项）。
+   *
+   * Node 22+ 默认把未处理的 rejection **直接抛成未捕获异常并退出进程**。
+   * 而这个服务里有多处「后台定时器 / 存储写入」的异步尾巴，
+   * 一次 `SQLITE_FULL` 或「库已关闭」就能让**整个网关**退出
+   *（不是那一个任务失败）—— 实测崩之前还会把未迁移的实例留在缓存里。
+   *
+   * 这里改为**只记日志不退出**：单条后台失败的代价，不该是全租户中断。
+   * 真正的致命错误（端口占用、库损坏到无法迁移）仍在启动阶段直接抛。
+   */
+  // ⚠️ 只注册一次：测试里会反复 startServer，每个都挂监听器会撞
+  // `MaxListenersExceededWarning`（也会让排障时看到一堆重复日志）。
+  if (!unhandledGuardInstalled) {
+    unhandledGuardInstalled = true
+    process.on('unhandledRejection', (error: unknown) => {
+      console.error('[fatal-guard] 未处理的异步异常（已拦截，进程继续）：', error)
+    })
+  }
+
+  const runtime = createNodeRuntime(options.databasePath)
+  const { env, db, taskRunnerNamespace } = runtime
+  const paired = hasReplica(db)
+  // 配对后由常在线的云端执行自动签到与巡检。已提交的手动任务仍按原计划恢复。
+  const autoCron = requestedCron && !paired
+
+  // 0. 启动前准备（旧 Croli 多出口池已随 v2.3.0 移除，不再注入代理钩子）
+
+  // 1. 恢复因重启中断的后台任务
+  try {
+    taskRunnerNamespace.restorePendingAlarms()
+    console.log('✅ [TaskRunner] 成功扫描并恢复所有未决后台任务调度。')
+  } catch (err) {
+    console.error('⚠️ [TaskRunner] 恢复未决任务时发生异常:', err)
+  }
+
+  // 面板静态资源的 gzip 缓存（路径 → 压缩后字节）。条目数 = 面板文件数，不会无限增长：
+  // 只缓存 `/panel/*` 下返回 200 的路径，未知路径是 404，不进缓存。
+  const gzipCache = new Map<string, Buffer>()
+
+  // 2. 创建 HTTP 服务器
+  const server = http.createServer(async (req, res) => {
+    const proto = (req.headers['x-forwarded-proto'] as string) || 'http'
+    const reqHost = (req.headers['host'] as string) || `${host}:${port}`
+    const fullUrl = `${proto}://${reqHost}${req.url || '/'}`
+
+    const abortCtrl = new AbortController()
+    req.on('aborted', () => {
+      if (!abortCtrl.signal.aborted) {
+        console.warn(`[http] 下游连接中断（req.aborted）：${req.method} ${(req.url || '/').split('?')[0]}`)
+      }
+      abortCtrl.abort()
+    })
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        if (!abortCtrl.signal.aborted) {
+          console.warn(`[http] 下游连接中断（res.close，writableEnded=false）：${req.method} ${(req.url || '/').split('?')[0]}`)
+        }
+        abortCtrl.abort()
+      }
+    })
+
+    const headers = new Headers()
+    for (const [key, val] of Object.entries(req.headers)) {
+      if (val === undefined) continue
+      // ⚠️ 客户端自带的 CF-Connecting-IP 一律丢弃，下方用可信来源重写（见 resolveClientIp）。
+      if (key === 'cf-connecting-ip') continue
+      if (Array.isArray(val)) {
+        for (const item of val) headers.append(key, item)
+      } else {
+        headers.set(key, val)
+      }
+    }
+
+    const clientIp = resolveClientIp(req.socket.remoteAddress, req.headers['x-forwarded-for'], trustProxy)
+    if (clientIp !== '') headers.set('cf-connecting-ip', clientIp)
+
+    const hasBody = req.method !== 'GET' && req.method !== 'HEAD'
+    let webReq: Request
+    try {
+      webReq = new Request(fullUrl, {
+        method: req.method,
+        headers,
+        body: hasBody ? (Readable.toWeb(req) as any) : null,
+        duplex: hasBody ? 'half' : undefined,
+        signal: abortCtrl.signal,
+      })
+    } catch (err: any) {
+      res.statusCode = 400
+      res.setHeader('content-type', 'application/json')
+      res.end(JSON.stringify({ error: 'Bad Request', message: err?.message || String(err) }))
+      return
+    }
+
+    const ctx = {
+      waitUntil(promise: Promise<unknown>): void {
+        promise.catch((err) => console.error('[Node waitUntil Error]', err))
+      },
+      passThroughOnException(): void {},
+    }
+
+    try {
+      const response = await worker.fetch(webReq, env, ctx as any)
+      res.statusCode = response.status
+      res.statusMessage = response.statusText
+
+      for (const [key, val] of response.headers.entries()) {
+        res.setHeader(key, val)
+      }
+
+      if (typeof (response.headers as any).getSetCookie === 'function') {
+        const cookies = (response.headers as any).getSetCookie()
+        if (cookies.length > 0) {
+          res.setHeader('set-cookie', cookies)
+        }
+      }
+
+      // SSE 立即刷出响应头（长思考期间可能长时间没有首块数据）
+      prepareSseResponse(res, response.headers)
+
+      const pathname = (req.url || '/').split('?')[0] ?? '/'
+      if (
+        response.body &&
+        response.status === 200 &&
+        pathname.startsWith('/panel/') &&
+        !response.headers.has('content-encoding') &&
+        /\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''))
+      ) {
+        let gz = gzipCache.get(pathname)
+        if (gz === undefined) {
+          gz = gzipSync(Buffer.from(await response.arrayBuffer()))
+          gzipCache.set(pathname, gz)
+        } else {
+          await response.body.cancel()
+        }
+        res.setHeader('content-encoding', 'gzip')
+        res.setHeader('vary', 'accept-encoding')
+        res.setHeader('content-length', gz.length)
+        res.end(gz)
+        return
+      }
+
+      if (response.body) {
+        const nodeStream = Readable.fromWeb(response.body as any)
+        nodeStream.pipe(res)
+        nodeStream.on('error', (err) => {
+          if (!res.headersSent) {
+            res.statusCode = 502
+            res.end('Upstream streaming error')
+          } else {
+            res.destroy(err)
+          }
+        })
+      } else {
+        res.end()
+      }
+    } catch (err: any) {
+      console.error(`[Unhandled Error] ${req.method} ${req.url}:`, err)
+      if (!res.headersSent) {
+        res.statusCode = 500
+        res.setHeader('content-type', 'application/json')
+        res.end(
+          JSON.stringify({
+            error: 'Internal Server Error',
+            message: err?.message || 'Server encountered an unexpected error',
+          }),
+        )
+      } else {
+        res.destroy(err)
+      }
+    }
+  })
+
+  // 3. 常驻后台计划任务（模拟 Cloudflare Cron，每小时整点分发）与启动温和余额预热
+  let cronInterval: NodeJS.Timeout | undefined
+  let warmTimeout: NodeJS.Timeout | undefined
+  const warmAbortCtrl = new AbortController()
+  let shuttingDown = false
+
+  const stopWarmSweep = () => {
+    if (warmTimeout !== undefined) {
+      clearTimeout(warmTimeout)
+      warmTimeout = undefined
+    }
+    if (!warmAbortCtrl.signal.aborted) {
+      warmAbortCtrl.abort()
+    }
+  }
+
+  if (autoCron) {
+    const warmEnabled = options.warmStartBalance ?? resolveWarmStartBalance(env)
+    if (warmEnabled) {
+      const delayMs = Math.max(0, options.warmStartDelayMs ?? WARM_START_DELAY_MS)
+      warmTimeout = setTimeout(() => {
+        warmTimeout = undefined
+        if (shuttingDown || warmAbortCtrl.signal.aborted) return
+        void runWarmBalanceSweep(env, {
+          gapMs: options.warmStartGapMs ?? WARM_START_GAP_MS,
+          signal: warmAbortCtrl.signal,
+          isStopped: () => shuttingDown || warmAbortCtrl.signal.aborted,
+        }).catch((err) => {
+          if (!shuttingDown && !warmAbortCtrl.signal.aborted) {
+            console.error('⚠️ [WarmSweep] 启动余额预热异常:', err)
+          }
+        })
+      }, delayMs)
+      warmTimeout.unref?.()
+    }
+    /**
+     * 🔴 **用 UTC+8 的小时戳做键，绝不能用本地时区**（2026-11-05 修）。
+     *
+     * ## 原实现的问题
+     *
+     * ```ts
+     * const now = new Date()
+     * if (now.getMinutes() <= 2 && now.getHours() !== lastDispatchedHour)
+     * ```
+     *
+     * 三处都踩在「本地时区」上：
+     * 1. `getHours()` 读本地小时 —— 服务器是 **UTC**（凤凰城机房、容器默认 UTC），
+     *    今天恰好对；但**任何人给容器加个 `TZ=Asia/Shanghai`**（很自然的想法），
+     *    触发时点就整体错位 8 小时，`SCHEDULE_UTC8[9]` 会在 UTC+8 的 1 点跑；
+     * 2. `getMinutes() <= 2` 是个**脆弱的容差窗**：若进程在 09:03 才起来
+     *    （重启 / 部署 / 容器拉起慢），当天的 9 点签到就**静默漏掉**，
+     *    而日志里只留一句「非任务时点」——极难发现；
+     * 3. 重启后 `lastDispatchedHour = -1`，同一小时可能**重复触发**
+     *    （`growth` 计划含 5 个真实对话任务，重复跑就是重复烧配额）。
+     *
+     * ## 现在的判据
+     *
+     * 小时戳 = `floor((now + 8h) / 1h)`。它有两个好处：
+     * - **与 `SCHEDULE_UTC8` / `utc8DayKey` / `cstDay` 同一套口径**（都是手写 +8），
+     *   服务器时区改成什么都**不影响**调度；
+     * - 天然去重（同一小时只会有一个相等的小时戳），不需要 `getMinutes()` 容差，
+     *   也不会因重启重复触发。
+     *
+     * ⚠️ 唯一代价：进程若在整点后很久才起来，那一小时就跳过了（不会补跑）。
+     * 这是**有意的**——补跑「几个小时前」的签到会与当前时点冲突；
+     * 而 `SCHEDULE_UTC8` 里 9/21 两个时点本身就是互为重试。
+     */
+    const CST_OFFSET_MS = 8 * 60 * 60 * 1000
+    const HOUR_MS = 60 * 60 * 1000
+    const hourKeyOf = (at: number): number => Math.floor((at + CST_OFFSET_MS) / HOUR_MS)
+    // 启动时锚定到当前小时戳：避免每次发版/重启 30s 内无视分钟立即触发整点续期扫描，
+    // 与 T+20s 的启动余额预热（warm_sweep）并发撞车导致 OAuth2 refresh_token 重放吊销。
+    let lastHourKey = hourKeyOf(Date.now())
+
+    const checkCron = async () => {
+      const now = Date.now()
+      const hourKey = hourKeyOf(now)
+      if (hourKey === lastHourKey) return
+      // ⚠️ 先落键再执行：执行期间若再次轮询，不会重复触发（执行本身可能耗时数十秒）
+      lastHourKey = hourKey
+      try {
+        console.log(
+          `⏰ [Cron] 触发后台自动任务分发：UTC+8 ${new Date(now + CST_OFFSET_MS).toISOString().slice(0, 16).replace('T', ' ')}`
+            + `（UTC ${new Date(now).toISOString().slice(0, 16).replace('T', ' ')}）`,
+        )
+        const ctx = {
+          waitUntil(promise: Promise<unknown>): void {
+            promise.catch((err) => console.error('[Cron waitUntil Error]', err))
+          },
+          passThroughOnException(): void {},
+        }
+        await worker.scheduled(
+          { cron: '0 * * * *', scheduledTime: now } as any,
+          env,
+          ctx as any,
+        )
+      } catch (err) {
+        console.error('❌ [Cron] 后台任务执行失败:', err)
+      }
+    }
+
+    // 每 30 秒探测一次（30 秒足够精确到「整点后不久」，又不会空转太多）
+    cronInterval = setInterval(() => {
+      void checkCron()
+    }, 30_000)
+    cronInterval.unref?.()
+  }
+
+  // 3b. 周期回收 idle DO 实例（内存治理，与 Cron 是否启用无关）。
+  // TaskRunner 按 uid 每账号一个实例，若不回收会随账号/任务数无限增长。
+  // pruneIdle 只回收「无未决 alarm 且闲过 5 分钟」的实例，绝不动正在排期的任务。
+  const pruneInterval = setInterval(() => {
+    try {
+      const removed = runtime.accountPoolNamespace.pruneIdle() + runtime.taskRunnerNamespace.pruneIdle()
+      if (removed > 0) {
+        console.log(`🧹 [GC] 回收 ${removed} 个 idle DO 实例（剩余内存实例：池 ${runtime.accountPoolNamespace.size} / 任务 ${runtime.taskRunnerNamespace.size}）`)
+      }
+    } catch (err) {
+      console.error('⚠️ [GC] 回收 idle DO 实例失败:', err)
+    }
+  }, 5 * 60 * 1000)
+  pruneInterval.unref?.()
+
+  // 4. 监听错误保护（避免 EADDRINUSE / EACCES 抛裸未捕获异常堆栈）
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    stopWarmSweep()
+    if (cronInterval) clearInterval(cronInterval)
+    clearInterval(pruneInterval)
+    // 若测试或外部调用方额外挂了自己的 error 监听器，交由调用方断言处理
+    if (server.listenerCount('error') > 1) return
+    try {
+      db.close()
+    } catch {
+      // ignore
+    }
+    const nextPort = Math.min(65535, Math.max(1024, port + 1))
+    if (err.code === 'EADDRINUSE') {
+      console.error(
+        `\n❌ 启动失败：端口 ${port} (${host}) 已被其他程序占用（EADDRINUSE）。\n` +
+          `   请关闭占用该端口的程序，或改用其他空闲端口（例如：--port ${nextPort}）。\n`,
+      )
+    } else if (err.code === 'EACCES') {
+      console.error(
+        `\n❌ 启动失败：没有权限绑定 ${host}:${port}（EACCES，可能是系统保留端口或权限不足）。\n` +
+          `   请改用其他空闲端口重试（例如：--port ${nextPort}）。\n`,
+      )
+    } else {
+      console.error(`\n❌ HTTP 服务监听异常（${err.code || 'UNKNOWN'}）：${err.message}\n`)
+    }
+    if (isDirectRun || localMode) {
+      process.exit(1)
+    }
+  })
+
+  // 5. 启动监听（可选国内/国际分流出口代理：按本机已配置的代理分流，未配置时直连）
+  const cnProxyRaw = process.env.CN_UPSTREAM_PROXY?.trim() ?? ''
+  const globalPoolRaw = process.env.GLOBAL_EGRESS_PROXIES?.trim() ?? ''
+  const globalPinnedRaw = process.env.GLOBAL_EGRESS_PINNED?.trim() ?? ''
+  let installedProxies: InstalledUpstreamProxies | undefined
+  const catalogProxy = localMode && options.databasePath !== ':memory:' ? windowsCatalogProxy() : undefined
+  if (catalogProxy || cnProxyRaw !== '' || globalPoolRaw !== '' || globalPinnedRaw !== '') {
+    try {
+      installedProxies = installUpstreamProxies({
+        catalogProxy,
+        ...(cnProxyRaw !== '' ? { cnProxyUrl: cnProxyRaw } : {}),
+        ...(globalPoolRaw !== '' ? { globalPoolRaw } : {}),
+        ...(globalPinnedRaw !== '' ? { globalPinnedRaw } : {}),
+      })
+    } catch {
+      // 国内代理配置无效时，仍须保持已配置的国际版账号出口。
+      if (catalogProxy || globalPoolRaw || globalPinnedRaw) installedProxies = installUpstreamProxies({ catalogProxy, globalPoolRaw, globalPinnedRaw })
+      console.error('⚠️ [Egress Proxy] 国内代理配置无效，国内请求保留原有直连方式。')
+    }
+  }
+  const globalSummary =
+    installedProxies && installedProxies.globalPool.length > 0
+      ? installedProxies.globalPool
+          .map((n) => `${n.label}(${n.url === 'direct' ? 'direct' : redactProxyUrl(n.url)})`)
+          .join(', ') +
+        (installedProxies.pinnedCount > 0 ? ` · 显式绑定 ${installedProxies.pinnedCount} 号` : '')
+      : installedProxies && installedProxies.pinnedCount > 0
+        ? `显式绑定 ${installedProxies.pinnedCount} 号`
+        : ''
+
+  server.listen(port, host, () => {
+    if (paired) env.LOCAL_SYNC = startReplica(runtime, invalidateReplicaCaches)
+    if (localMode || isDirectRun) {
+      // 不阻塞端口就绪，延迟预读目录。未登录、停用的供应商不访问上游。
+      const timer = setTimeout(() => { void warmBuddyCatalogs(env).catch(() => {}) }, 1500)
+      timer.unref()
+      server.once('close', () => clearTimeout(timer))
+    }
+    if (localMode) {
+      // 本地版启动器 start-local.mjs 已输出完整面板地址与口令框体，此处仅输出单行就绪确认，避免「VPS」字样双横幅冲突
+      const displayHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host
+      console.log(
+        `  ✅ 服务已就绪（监听 http://${displayHost}:${port} · 自动任务${autoCron ? '已启用' : '已禁用'}）\n`,
+      )
+      return
+    }
+    // 对外的公网地址（可选）：由 PUBLIC_URL 环境变量提供，避免把域名硬编码进代码。
+    const publicUrl = process.env.PUBLIC_URL?.trim()
+    console.log(`
+🚀 free-llm-router 已启动并在 VPS 上运行！
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  ▸ 监听地址: http://${host}:${port}${publicUrl ? `\n  ▸ 对外地址: ${publicUrl}` : ''}
+  ▸ 控制面板: http://${host}:${port}/panel/
+  ▸ 运行平台: Node.js ${process.version} (${process.arch} - ${process.platform})
+  ▸ 数据库  : ${process.env.DATABASE_PATH || './data/router.db'}
+  ▸ 登录方式: 面板账号密码，接口仅接受子密钥
+  ▸ 自动任务: ${autoCron ? '已启用 (每小时巡检与自动签到)' : '已禁用'}${installedProxies?.cnProxyLabel ? `\n  ▸ 国内出口: ${installedProxies.cnProxyLabel} (国内 Buddy 和小浣熊)` : ''}${globalSummary ? `\n  ▸ 国际出口: ${globalSummary}` : ''}
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+`)
+  })
+
+  // 6. 优雅退出（防重入 + Windows 控制台关闭/Ctrl+Break SIGBREAK 落盘保护）
+  const shutdown = () => {
+    env.LOCAL_SYNC?.stop()
+    if (shuttingDown) return
+    shuttingDown = true
+    console.log('\n🛑 正在停止 free-llm-router 服务...')
+    stopWarmSweep()
+    if (installedProxies) {
+      installedProxies.uninstall()
+      installedProxies = undefined
+    }
+    if (cronInterval) clearInterval(cronInterval)
+    clearInterval(pruneInterval)
+    /**
+     * 🔴 **必须带强制超时**（2026-10-21 审查补，并发专项）。
+     *
+     * `server.close()` 的语义是「停止接受新连接，等**现有连接全部结束**才回调」。
+     * 而 SSE / 长连接（推理进行中）**不会自己结束** —— 于是回调永远不执行，
+     * `db.close()` 从未跑过（注释宣称的「安全关闭并落盘 SQLite」不成立，WAL 未 checkpoint），
+     * 10 秒后被 Docker 的默认 `stop_grace_period` SIGKILL 掉。
+     *
+     * 而且被腰斩的那个 alarm，它的 `system_alarms` 行已在触发时删掉 ——
+     * 叠加「start() 早退不补排」就是一次完整的「任务静默停摆」事故。
+     */
+    let closed = false
+    const finish = (reason: string) => {
+      if (closed) return
+      closed = true
+      try {
+        db.close()
+        console.log(`💾 SQLite 数据库连接已安全关闭（${reason}）。`)
+      } catch (err) {
+        console.error('关闭数据库连接失败:', err)
+      }
+      process.exit(0)
+    }
+
+    // 8 秒兜底：小于 Docker 默认的 10 秒，保证我们**先于** SIGKILL 收尾
+    setTimeout(() => finish('强制超时，已放弃等待长连接结束'), 8_000).unref?.()
+    // 主动断开长连接（SSE），让 close 的回调能及时执行
+    server.closeAllConnections?.()
+    server.close(() => finish('全部连接已结束'))
+  }
+
+  process.on('SIGINT', shutdown)
+  process.on('SIGTERM', shutdown)
+  if (process.platform === 'win32') {
+    try {
+      process.on('SIGBREAK', shutdown)
+    } catch {
+      // ignore
+    }
+  }
+
+  // 测试反复创建/关闭 server 时自动卸载信号监听与定时器，防止 MaxListenersExceededWarning
+  server.once('close', () => {
+    env.LOCAL_SYNC?.stop()
+    installedProxies?.uninstall()
+    installedProxies = undefined
+    stopWarmSweep()
+    if (cronInterval) clearInterval(cronInterval)
+    clearInterval(pruneInterval)
+    process.off('SIGINT', shutdown)
+    process.off('SIGTERM', shutdown)
+    if (process.platform === 'win32') {
+      try {
+        process.off('SIGBREAK', shutdown)
+      } catch {
+        // ignore
+      }
+    }
+  })
+
+  return { server, runtime }
+}
+
+if (isDirectRun) {
+  startServer()
+}

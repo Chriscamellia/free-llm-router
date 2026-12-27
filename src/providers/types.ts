@@ -1,0 +1,491 @@
+/**
+ * 多供应商抽象层。
+ *
+ * ## 为什么需要这一层
+ *
+ * 本项目最初只做 WorkBuddy（腾讯）。要接入其它供应商时，**不能**把每个供应商
+ * 的分支写进网关 —— 那会让 `gateway/server.ts` 变成一个巨大的 switch，
+ * 且每加一家都要动核心路径。
+ *
+ * 这里的做法：把「一家供应商」的全部差异收敛到一个 `Provider` 接口
+ * （对应参考项目 `deepseek-harness-codearts` 的 `LlmAdapter` 思路），
+ * 网关只依赖接口，不认具体供应商。
+ *
+ * ## 与参考项目的关键差异
+ *
+ * 参考项目依赖 DSH 宿主（`LlmRuntimeLike` / `settingsNamespace` / 注册表），
+ * 本项目**刻意不依赖任何宿主** —— `Provider` 是自包含的纯接口，
+ * 只用 Web 标准 API（`fetch` / `Request` / `ReadableStream` / WebCrypto）。
+ * 这样它既能跑在 Workers，也能在 Node 单测里跑。
+ *
+ * ## 移植纪律（来自对参考项目的实测分析）
+ *
+ * 1. **登录机制决定可行性**：设备码轮询可在 Workers 跑；
+ *    依赖 `127.0.0.1:<port>` 本地回调的**默认不可能**跑（Workers 无监听 socket）。
+ *    唯一的例外是**回调 URL 由调用方决定**的上游（如 codearts 的
+ *    `auth_callback_url`）：此时可以把回调指到本服务自己的 URL，由 Worker 接住
+ *    浏览器回跳（见 `src/providers/codearts.ts` 的登录小节）。反过来，
+ *    若上游**自己**把回调拼成本机地址（lobsterai / trae），则仍然不可移植。
+ *    这类供应商只支持「导入凭据」。
+ * 2. **不假装支持**：不可移植的能力（如需 headful 浏览器的签到）
+ *    必须在 `capabilities` 里**显式声明为 false**，而不是运行时静默失败。
+ */
+
+/** 凭据形态：所有供应商共用，但字段含义由各供应商解释。 */
+export interface ProviderCredential {
+  /** 供应商 id（如 `workbuddy` / `cline`）。 */
+  provider: string
+  /** 该供应商标识账号的稳定 id（用作主键）。 */
+  uid: string
+  /** 访问令牌（Bearer 值，含供应商要求的前缀）。 */
+  accessToken: string
+  /** 刷新令牌（可能为空）。 */
+  refreshToken: string
+  /** 绝对过期时刻（epoch ms）。0 = 未知/不过期。 */
+  expiresAt: number
+  /** 昵称（展示用）。 */
+  nickname: string
+  /**
+   * 供应商特有字段的**兜底口袋**。
+   *
+   * ⚠️ 用途是容纳那些不影响主流程、但个别供应商需要的字段
+   * （如 codearts 的 AK/SK、qoder 的 machineToken）。
+   * **不要把主流程必需的字段塞进来** —— 那会失去类型检查。
+   */
+  extras: Record<string, string>
+}
+
+/**
+ * 供应商能力声明。
+ *
+ * ⚠️ **必须如实声明**。声明了却做不到，会让用户以为能用而实际失败；
+ * 反之则会隐藏可用能力。两者都比「不支持」更糟 ——
+ * 后者至少是**可解释**的（AGENTS.md §7.2「失败必须显式」）。
+ */
+export interface ProviderCapabilities {
+  /** 能否在 Workers 里完成设备码/轮询式登录（false ⇒ 只能导入凭据）。 */
+  login: boolean
+  /** 能否列出模型目录。 */
+  listModels: boolean
+  /** 能否流式对话。 */
+  chat: boolean
+  /** 能否查余额。 */
+  balance: boolean
+  /** 能否自动每日签到。 */
+  checkin: boolean
+  /**
+   * 登录不可用时的**可读原因**（会直接显示在面板上）。
+   *
+   * ⚠️ 不要写「不支持」这种无信息量的文案 —— 要说清**为什么**，
+   * 用户才知道该怎么办（例如「需本地回调监听，请从桌面端导出凭据」）。
+   */
+  loginBlockedReason?: string
+  /**
+   * 签到不可用时的**可读原因**。
+   *
+   * ⚠️ 与 `loginBlockedReason` 同理：`checkin: false` 必须能解释清楚，
+   * 否则用户会以为是本服务的缺陷（实测：国际版**上游本就没有**签到接口）。
+   */
+  checkinBlockedReason?: string
+  /**
+   * 余额查询不可用时的**可读原因**（面板在「查不到余额」时展示）。
+   * 例如 OpenCode Zen 没有积分端点、Gemini API Key 模式无余额接口。
+   */
+  balanceBlockedReason?: string
+}
+
+/** 对话请求（与 OpenAI 兼容，但由各供应商自行转换）。 */
+import type { ConversationContext } from './conversation.js'
+
+export interface ChatRequest {
+  /** 模型 id（**不含** `provider/` 前缀）。 */
+  model: string
+  /** 已准备好的请求体（OpenAI 形状，由网关清洗过）。 */
+  body: Record<string, unknown>
+  /** 客户端断开信号。 */
+  signal: AbortSignal
+  /**
+   * 会话 / 轮级请求 id（可选）。
+   *
+   * ⚠️ 只有 WorkBuddy **国际服**在用它：上游强校验会话头族，缺了回 400 `11-128`。
+   * 其余 provider 不读这个字段（国内服实测不需要）。
+   */
+  conversation?: ConversationContext
+  /** 账号级会话链（b3 三件套）开关覆盖（可选，不传回落全局）。 */
+  sessionTrace?: boolean
+  /**
+   * **已序列化好的上游请求体**（可选，仅 buddy / workbuddy / `preparedBodyKind === 'passthrough'` 的供应商使用）。
+   *
+   * Workers Free 每次调用只有 10ms CPU；大请求体「整包重新序列化 + 指纹扫描」
+   * 一项就能用掉 5ms 以上。网关可以把这一步交给 Durable Object 代算
+   * （见 `AccountPoolDO.prepareBuddyBody`），把结果字节放在这里；
+   * 供应商适配器见到它就**直接发送**，不再本地重新准备。
+   */
+  preparedBody?: Uint8Array
+  /**
+   * `preparedBody` 的 SHA-256（十六进制，小写；可选）。
+   *
+   * 给「请求签名需要请求体摘要」的供应商（如 Croli）用：摘要已由 DO 代算时，
+   * Worker 侧不必再对大请求体算一遍。
+   */
+  preparedBodySha256?: string
+}
+
+/** 模型目录条目（统一形状）。 */
+export interface ProviderModel {
+  /** 计价口径独立于 Key 有效性和模型开关。 */
+  billing?: import('./catalog-billing.js').ModelBilling
+  /** 上游暂时不可用，返回的是过期的目录快照。 */
+  catalogStale?: boolean
+  id: string
+  name: string
+  /** 上下文窗口（0 = 未知）。 */
+  contextWindow: number
+  /** 单次输出上限（0 = 未知）。 */
+  maxOutput: number
+  /** 是否支持图片输入。 */
+  supportsImage: boolean
+  /** 是否免费额度模型。 */
+  isFree: boolean
+  /**
+   * **计费倍率**（可选）。
+   *
+   * ⚠️ 用 `number | undefined` 而不是 `string`：
+   * 上游下发的是 `"x0.21"` 这种**形态各异**的字符串（有的家可能给数字），
+   * 由各 provider 自己解析成数字后填这里。
+   * `undefined` = **该家没提供**（不是「免费」，也不是「不可用」）。
+   */
+  priceFactor?: number
+  /**
+   * 可选思考档位（上游明确列出的才有，如 WorkBuddy 的 `reasoning.supportedEfforts`）。
+   * `/v1/models` 会以 `reasoning_efforts` 透出，面板据此生成 DSH 的 `reasoningEfforts`。
+   */
+  reasoningEfforts?: string[]
+  /** 默认思考档位。 */
+  defaultEffort?: string
+  /** 能否关闭思考（只认上游显式给的布尔）。 */
+  canDisableThinking?: boolean
+}
+
+/** 余额信息（统一形状）。 */
+export interface ProviderBalance {
+  /** 查询成功但上游未提供可统计的明细。此时 total 是占位值，不能当作零余额采样。 */
+  unavailable?: true
+  /** 可用总额。 */
+  total: number
+  /** 即将过期的额度（0 = 无）。 */
+  expiring: number
+  /** 最早过期时刻（0 = 无）。 */
+  earliestExpiry: number
+  /** 明细条目（可空）。 */
+  packages: Array<{ name: string; amount: number; expiry: number }>
+}
+
+/** 签到结果。 */
+export interface CheckinResult {
+  /** 今天是否已签到（幂等命中）。 */
+  alreadyDone: boolean
+  /** 本次获得的额度（0 = 未知或不适用）。 */
+  gained: number
+  /** 可读说明。 */
+  detail: string
+  /**
+   * 是否需要用户人工到官方客户端/网页处理（例如豆包工作需电脑版签到、
+   * 商汤小浣熊需官网滑块领取）。
+   *
+   * ⚠️ `alreadyDone=false, gained=0, requiresManual=true` 表示「没有代签成功」，
+   * 调用方**绝不能**把它记成 `lastCheckinDay`/`noteSuccess` —— 否则面板和日志
+   * 会谎报今日已签到，用户第二天才发现积分没到账。
+   */
+  requiresManual?: boolean
+}
+
+/**
+ * 一个供应商。
+ *
+ * ## 实现纪律
+ *
+ * - **每个方法都必须自己处理错误并抛出带原文的异常**，
+ *   绝不返回「空结果」冒充成功（那是最难排查的失败形态）。
+ * - **不要在这层做账号池/冷却** —— 那是 `AccountPoolDO` 的职责。
+ *   这一层只回答「用这份凭据能不能成、结果是什么」。
+ */
+export interface Provider {
+  /** 供应商 id（小写，用于 URL 与存储）。 */
+  readonly id: string
+  /** 展示名。 */
+  readonly name: string
+  /** 能力声明。 */
+  readonly capabilities: ProviderCapabilities
+
+  /**
+   * 从用户粘贴的任意形状里解析出凭据。
+   *
+   * ⚠️ 各供应商的凭据形态差异极大（有的嵌套、有的扁平、有的要 AK/SK）。
+   * 实现必须**宽容**（尽量认）但**严格**（缺关键字段就抛错，
+   * 不要用空字符串兜底 —— 那会产出永远 401 的凭据）。
+   */
+  parseCredential(input: unknown): ProviderCredential
+
+  /** 列出模型目录。 */
+  listModels(credential: ProviderCredential, signal: AbortSignal): Promise<ProviderModel[]>
+
+  /**
+   * 发起流式对话，返回**上游原始响应**。
+   *
+   * 返回 `Response` 而不是解析后的 chunk：网关需要**逐帧透传**（10ms CPU 约束），
+   * 由 `stream` 模块统一转换，供应商层不重复实现流处理。
+   */
+  chat(credential: ProviderCredential, request: ChatRequest): Promise<Response>
+
+  /** 查余额（`capabilities.balance === false` 时不该被调用）。 */
+  balance?(credential: ProviderCredential, signal: AbortSignal): Promise<ProviderBalance>
+
+  /** 每日签到（`capabilities.checkin === false` 时不该被调用）。 */
+  checkin?(credential: ProviderCredential, signal: AbortSignal): Promise<CheckinResult>
+
+  /**
+   * 续期凭据（用 `refreshToken` 换新的 `accessToken`）。
+   *
+   * ## ⚠️ 为什么这是个必须补的缺口（实测踩到）
+   *
+   * 上游令牌都有寿命（实测本地凭据：cline 已过期 7 小时、raccoon 5 小时、
+   * codearts 的 `expires_at` 是 ISO 时间且已过）。**过期后所有请求都 401**，
+   * 而本项目**从来没有调用过续期** —— `upstream/auth.ts` 里的
+   * `refreshCredential` 写好了却没人调，等于账号用一天就废。
+   *
+   * 故这一层是必需的：过期不是「凭据坏了」，而是「该续期了」。
+   * 网关在收到 401 时会用本方法续期并**重放一次**请求。
+   *
+   * 返回**新凭据**（调用方负责落盘）；无法续期时抛 `ProviderError`
+   * 并说明原因（如「缺少 refresh_token，请重新登录」）。
+   */
+  refresh?(credential: ProviderCredential, signal: AbortSignal): Promise<ProviderCredential>
+
+  /**
+   * 对象凭据的**判别式**（自动识别时用）。
+   *
+   * ## ⚠️ 为什么必须有它（实测踩到的严重缺陷）
+   *
+   * 多个供应商的凭据形状**高度重叠**，最要命的是：**WorkBuddy、cline、minimax、
+   * zcode 的 access token 都是三段式 JWT**（实测 WorkBuddy 的 token 就是标准
+   * `eyJhbGciOiJSUzI1NiIsImtpZCI6…`，1500 字符）。因此
+   * **靠令牌形状无法区分**是哪一家。
+   *
+   * 更糟的是字段名也重叠：cline 把 `uid` / `user_id` 当作 `accountId` 的别名，
+   * 而 DSH 形态的 WorkBuddy 凭据恰好就有 `user_id`。结果实测
+   * `{accessToken, uid}` 被 **cline 抢走**，存成一个 cline 账号，
+   * 一用就 401 —— 而用户以为导入的是 WorkBuddy。
+   *
+   * ⇒ 判据必须是**该供应商独有**的字段（别家不会有），而不是通用别名。
+   * 返回 true 表示「这个对象看起来是我的」。
+   *
+   * 未声明该方法 = 「不参与对象形态的自动识别」（只接受显式声明）。
+   * 这样设计是刻意的：**宁可要求用户显式说明，也不要把凭据存错家**。
+   */
+  matchesShape?(input: Record<string, unknown>): boolean
+
+  /**
+   * 裸字符串凭据的**判别式**（自动识别时用）。
+   *
+   * ## ⚠️ 为什么需要它（实测踩到的系统性缺陷）
+   *
+   * 有四个供应商支持「直接粘贴令牌字符串」这种形态（cline / minimax /
+   * opencode / zcode）。若它们都无条件接受任何非空字符串，那么
+   * `parseCredentialAnywhere` 的**自动识别**会把**任意文本**交给排在最前的那家
+   * —— 实测 `parseCredentialAnywhere('str')` 被 minimax 收下，
+   * 产出一个永远 401 的假账号，而用户看到的是「导入成功」。
+   *
+   * ⇒ 自动识别时，只有**形状匹配**的供应商才有资格收下裸字符串。
+   * 显式声明供应商时**不校验**（用户已明确说了这是哪家，不该替他判断）。
+   *
+   * 返回 `undefined` 表示「不支持裸字符串形态」。
+   */
+  readonly bareStringPattern?: RegExp
+
+  /**
+   * 判断该错误是否值得**换号重试**。
+   *
+   * 缺省语义（各供应商可覆盖）：429 与 402 值得换号，
+   * 其余（400 请求非法 / 5xx 服务端故障）换号无用。
+   */
+  shouldRotate?(status: number, bodyText: string): boolean
+
+  /**
+   * 上游请求体的**代算方式**（可选）。
+   *
+   * - `undefined`：适配器自己准备请求体（默认）。
+   * - `'passthrough'`：上游请求体 = 客户端请求体原样透传，仅把 `model` 换成裸名、
+   *   强制 `stream: true`。网关可据此请 Durable Object 代算「序列化 + SHA-256」
+   *   （见 `AccountPoolDO.preparePassthroughBody`），再把字节与摘要经
+   *   `ChatRequest.preparedBody` / `preparedBodySha256` 交给适配器。
+   *
+   * ⚠️ 两处产出必须**逐字节一致**（都是 `JSON.stringify({...body, model, stream: true})`），
+   * 否则「代算」与「本地兜底」会发出不同的请求、算出不同的签名。
+   */
+  readonly preparedBodyKind?: 'passthrough'
+
+  /**
+   * 重新导入同一账号的凭据时，需要从**旧凭据**沿用的 `extras` 键（可选）。
+   *
+   * ⚠️ `putCredential` 是整体覆盖：用户在桌面端重新登录后重新导入时，
+   * 新凭据里没有那些「由本服务自己生成、与登录态无关」的字段
+   * （如 Croli 的设备私钥）。丢了它们就得重新注册设备 —— 而上游对设备数有上限。
+   */
+  readonly preserveExtrasOnReimport?: readonly string[]
+
+  /**
+   * 导入凭据后，是否要立刻调用一次 `refresh()` 把账号「预备好」（可选）。
+   *
+   * 用于「首次使用前必须先在上游登记身份」的供应商（如 Croli 要登记签名用的设备）。
+   * 导入请求的请求体很小、CPU 预算充裕；若把登记推迟到第一次对话，
+   * 它就得与大请求体的解析挤在同一次调用里（Workers Free 每次只有 10ms CPU）。
+   *
+   * ⚠️ 只是**提前**做，不是唯一入口：对话 / 定时任务的续期链路仍会在缺身份时补做。
+   */
+  readonly primeOnImport?: boolean
+}
+
+/** 供应商层抛出的错误（带可读原因，便于面板与日志）。 */
+export class ProviderError extends Error {
+  readonly provider: string
+  readonly httpStatus: number
+  /** 是否值得换号重试。 */
+  readonly retryable: boolean
+  /**
+   * 可选的错误语义覆盖（如 `model_denied`）。
+   *
+   * 上游用 HTTP 402 表示「该模型需要订阅/购买积分」时，通用分类会当成
+   * `credit_exhausted` 把**整个账号**硬冷却到次日 04:00，导致同账号其它
+   * 可用模型也被锁死；provider 可在确定语义时显式指定 `kind`。
+   */
+  readonly kind?: string
+
+  constructor(input: {
+    provider: string
+    message: string
+    httpStatus?: number
+    retryable?: boolean
+    kind?: string
+  }) {
+    super(input.message)
+    this.name = 'ProviderError'
+    this.provider = input.provider
+    this.httpStatus = input.httpStatus ?? 0
+    this.retryable = input.retryable ?? false
+    if (input.kind !== undefined) this.kind = input.kind
+  }
+}
+
+/**
+ * 把 `provider/model` 形式的模型名拆开。
+ *
+ * ## 为什么用前缀而不是查表
+ *
+ * 不同供应商的模型 id **可能重名**（多家都有 `glm-4.6` 之类）。
+ * 用 `provider/` 前缀是无歧义的，且对客户端透明（OpenAI 客户端
+ * 只把它当字符串）。
+ *
+ * ⚠️ 无前缀时的处理：**回落到默认供应商**（而不是报错）。
+ * 理由：本项目既有用户已经在用裸模型名（`deepseek-v4-flash`），
+ * 突然要求加前缀会破坏兼容性。
+ *
+ * @param bound 子密钥「固定走某一家」时传该家 id（缺省 / 空串 = 未绑定，行为与以前完全一致）。
+ *   非空时**委托** {@link splitBoundModelName}：裸名归到该家，别家前缀以 `conflict` 报出。
+ *   ⚠️ 做成参数而不是在调用方另写一行：调用点 `const routed = splitModelName(effectiveModel, …)`
+ *   的写法与顺序（先剥临期前缀 → 再判聚合 → 再拆名）被 `tests/expiring-prefix`、
+ *   `tests/providers`、`tests/gateway` 的源码纪律测试钉住，不要改动它的形状。
+ */
+export function splitModelName(
+  raw: string,
+  knownProviders: readonly string[],
+  defaultProvider: string,
+  bound = '',
+): { provider: string; model: string; conflict?: string } {
+  if (bound !== '') return splitBoundModelName(raw, bound, knownProviders)
+  const slash = raw.indexOf('/')
+  if (slash > 0) {
+    const head = raw.slice(0, slash)
+    // 只有**已知供应商**才当作前缀 —— 否则像 `deepseek/v3` 这种
+    // 上游自带的斜杠模型名会被误拆。
+    if (knownProviders.includes(head)) {
+      return { provider: head, model: raw.slice(slash + 1) }
+    }
+    // 前缀大小写不敏感：客户端里手填的 `Workbuddy/…` 也该落到 `workbuddy`，
+    // 而不是被当成默认供应商的一个（不存在的）模型名。供应商 id 全小写，不会撞车。
+    const lower = head.toLowerCase()
+    const canonical = knownProviders.find((p) => p.toLowerCase() === lower)
+    if (canonical !== undefined) return { provider: canonical, model: raw.slice(slash + 1) }
+  }
+  return { provider: defaultProvider, model: raw }
+}
+
+/**
+ * 子密钥「固定走某一家」时的模型名拆解（`limits.provider` 非空时代替 {@link splitModelName}）。
+ *
+ * ## 解决的问题（用户反馈）
+ * 「导出 API Key 后 opus 5.5 无法使用，总是选择错误的账号」：裸名按既有规则回落到
+ * **默认供应商**，而模型只在别家。绑定后裸名直接归到指定的那一家。
+ *
+ * | 调用方写的 model | 结果 |
+ * |---|---|
+ * | 裸名 `claude-opus-5.5` | 归到 `bound` |
+ * | 本家前缀 `Croli/claude-opus-5.5`（大小写不敏感） | 剥掉前缀，归到 `bound` |
+ * | 别家前缀 `buddy/glm-5.3-flash` | `conflict = 'buddy'`（由调用方拒绝，不能悄悄改道） |
+ * | 非供应商前缀的斜杠名 `deepseek/v3` | 整串当模型名归到 `bound`（与 `splitModelName` 同口径） |
+ *
+ * ⚠️ 判断「斜杠前面是不是供应商」必须**查注册表**（大小写不敏感），
+ * 与 `splitModelName` 完全一致 —— 否则上游自带的斜杠模型名会被误判成「别家」。
+ * ⚠️ 调用方必须先把 `expiringonly/`、`expiring/` 前缀剥掉再传进来。
+ */
+export function splitBoundModelName(
+  raw: string,
+  bound: string,
+  knownProviders: readonly string[],
+): { provider: string; model: string; conflict?: string } {
+  const slash = raw.indexOf('/')
+  if (slash > 0) {
+    const head = raw.slice(0, slash)
+    const canonical = knownProviders.find((p) => p.toLowerCase() === head.toLowerCase())
+    if (canonical !== undefined) {
+      return canonical === bound
+        ? { provider: bound, model: raw.slice(slash + 1) }
+        : { provider: canonical, model: raw.slice(slash + 1), conflict: canonical }
+    }
+  }
+  return { provider: bound, model: raw }
+}
+
+/**
+ * ## ⚠️ 关于「轮换型 refresh token」的操作纪律（实测教训）
+ *
+ * 部分上游的 refresh token 是**单次使用**的。续期成功后会返回一个**新的**
+ * refresh token，旧的立刻作废：
+ *
+ * | 供应商 | 行为 |
+ * |---|---|
+ * | Raccoon | 轮换（实测：手工 curl 一次后，文件里的 token 再也不能用） |
+ * | CodeArts | 轮换（实测：`STS5.1806 invalid refresh token: 'the refresh token has been used'`） |
+ * | Trae | 轮换（已在 trae.ts 注明） |
+ * | Cline | 不轮换（响应里正常不带新 refresh_token） |
+ *
+ * **教训**：我曾在排查时直接拿**用户的真实** refresh token 手工发一次
+ * 续期请求做验证 —— 那一次就把凭据消耗掉了，用户只能重新登录。
+ *
+ * 故：**任何需要消耗 refresh token 的验证，都必须先把它落盘的新值存下来**，
+ * 或者干脆不要用真实凭据做这种验证（改用 mock）。
+ * 上面的 `refresh()` 契约已经保证「返回新凭据、由调用方落盘」，
+ * 手工验证时也必须遵守这条 —— 拿到返回值就写回，而不是只看它成不成功。
+ */
+/**
+ * 对 `credential.extras` 做轻量快照，用于监测 provider 在运行时（如 Gemini 静态 Key 标记
+ * 或 OAuth 续期补全字段）就地补充了 `extras` 后，触发调用方将变更加密落盘到 AccountPoolDO，
+ * 避免服务重启或 Worker 冷启动后丢弃已注册设备私钥、反复消耗上游设备名额。
+ */
+export function snapshotCredentialExtras(credential: ProviderCredential): string {
+  const extras = credential.extras
+  if (extras === undefined || extras === null) return ''
+  return JSON.stringify(extras)
+}
+
+export type RefreshRotationDiscipline = never
